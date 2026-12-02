@@ -1,0 +1,74 @@
+name: CI / Release
+
+on:
+  push:
+    branches: [main]
+    # Publishing is driven by the tag
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # Dev tools only (ruff, pytest) come from pyproject.toml; the tool itself
+      # has no runtime dependencies, so there is no lockfile.
+      - run: pip install -e '.[dev]'
+      - run: ruff check .
+
+  test:
+    name: Test (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The Python versions of the target laptops: Ubuntu 22.04 and 24.04.
+        python: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e '.[dev]'
+      # Includes the packaging test that builds the pyz and runs it with `python -I`.
+      - run: pytest -v
+
+  publish:
+    name: Release ztp.pyz
+    needs: [check, test]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      # contents: write is for creating the release and uploading the asset.
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: scripts/build.sh
+      - name: Smoke test the built pyz (isolated, as it runs on the laptop)
+        run: python -I dist/ztp.pyz --version
+      - name: Create the GitHub release and attach ztp.pyz
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::notice::Release $TAG already exists, replacing its ztp.pyz."
+            gh release upload "$TAG" dist/ztp.pyz --clobber
+            exit 0
+          fi
+          # A semver prerelease carries a hyphen (v1.4.0-rc1).
+          flags=(--generate-notes --verify-tag)
+          case "$TAG" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" dist/ztp.pyz "${flags[@]}"

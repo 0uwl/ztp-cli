@@ -6,7 +6,7 @@ A single-file, dependency-free Python tool (`ztp.pyz`) that serves the HTTP side
 
 ## Quick start
 
-Download `ztp.pyz` from the GitHub Releases page (or run `scripts/build.sh`), copy it to the laptop. Needs Python 3.9+ and nothing else; it works offline.
+Download `ztp.pyz` from the GitHub Releases page (or run `scripts/build.sh`), copy it to the laptop. Needs Python 3.10+ and nothing else; it works offline.
 
 ```
 ./ztp.pyz --image cat9k_iosxe.17.09.04a.SPA.bin --config day0.cfg
