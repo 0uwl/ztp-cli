@@ -7,7 +7,7 @@ name = "ztp"
 version = "0.1.0"
 description = "HTTP side of Zero Touch Provisioning for Cisco Catalyst (IOS XE)"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
