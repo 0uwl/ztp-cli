@@ -1,0 +1,21 @@
+[Unit]
+Description=ZTP HTTP server for Cisco Catalyst
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Files under /opt/ztp must be world-readable (DynamicUser has no access otherwise).
+# Startup hashes the image, so a large image delays the first response by a bit.
+# Add --bind <lan-ip> to listen on one interface only (default is all).
+ExecStart=/opt/ztp/ztp.pyz --image /opt/ztp/cat9k_iosxe.17.09.04a.SPA.bin --config /opt/ztp/day0.cfg --port 8080
+DynamicUser=yes
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/opt/ztp
+
+[Install]
+WantedBy=multi-user.target
