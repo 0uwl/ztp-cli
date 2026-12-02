@@ -1,0 +1,89 @@
+import socket
+
+import pytest
+
+from ztp import __version__, cli
+from ztp.files import parse_version
+from ztp.server import ZtpServer
+
+
+@pytest.fixture
+def files(tmp_path):
+    img = tmp_path / "cat9k_iosxe.17.09.04a.SPA.bin"
+    img.write_bytes(b"x" * 1000)
+    cfg = tmp_path / "day0.cfg"
+    cfg.write_text("hostname a\n")
+    return img, cfg
+
+
+def run(*args):
+    return cli.main([str(a) for a in args])
+
+
+def test_version(capsys):
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--version"])
+    assert e.value.code == 0
+    assert __version__ in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("cat9k_iosxe.17.09.04a.SPA.bin", "17.09.04a"),
+    ("cat9k_lite_iosxe.17.12.03.SPA.bin", "17.12.03"),
+    ("random.bin", None),
+])
+def test_parse_version(name, expected):
+    assert parse_version(name) == expected
+
+
+def test_missing_files(files, tmp_path, capsys):
+    img, cfg = files
+    assert run("--image", tmp_path / "nope.bin", "--config", cfg) == 1
+    assert run("--image", img, "--config", tmp_path) == 1
+    assert "not a file" in capsys.readouterr().err
+
+
+def test_unreadable_file(files, capsys):
+    import os
+    img, cfg = files
+    if os.geteuid() == 0:
+        pytest.skip("root can read anything")
+    cfg.chmod(0)
+    assert run("--image", img, "--config", cfg, "--port", 0) == 1
+    assert "not readable" in capsys.readouterr().err
+
+
+def test_unparseable_version_needs_override(files, tmp_path, monkeypatch, capsys):
+    _, cfg = files
+    odd = tmp_path / "firmware.bin"
+    odd.write_bytes(b"x")
+    assert run("--image", odd, "--config", cfg, "--port", 0) == 1
+    assert "--version-override" in capsys.readouterr().err
+    monkeypatch.setattr(ZtpServer, "serve_forever", lambda self: (_ for _ in ()).throw(KeyboardInterrupt))
+    assert run("--image", odd, "--config", cfg, "--port", 0, "--version-override", "1.2.3") == 0
+    assert "target version: 1.2.3" in capsys.readouterr().out
+
+
+def test_unsafe_filename(files, tmp_path, capsys):
+    _, cfg = files
+    bad = tmp_path / "my image.bin"
+    bad.write_bytes(b"x")
+    assert run("--image", bad, "--config", cfg, "--version-override", "1") == 1
+
+
+def test_port_in_use(files, capsys):
+    img, cfg = files
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen()
+    assert run("--image", img, "--config", cfg, "--bind", "127.0.0.1", "--port", s.getsockname()[1]) == 1
+    assert "cannot bind" in capsys.readouterr().err
+    s.close()
+
+
+def test_banner_and_clean_shutdown(files, monkeypatch, capsys):
+    img, cfg = files
+    monkeypatch.setattr(ZtpServer, "serve_forever", lambda self: (_ for _ in ()).throw(KeyboardInterrupt))
+    assert run("--image", img, "--config", cfg, "--port", 0) == 0
+    out = capsys.readouterr().out
+    assert "hashing" in out and "md5" in out and "sha256" in out and "/ztp.py" in out and "all interfaces" in out

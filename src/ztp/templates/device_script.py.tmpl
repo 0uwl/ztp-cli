@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+# ZTP script for Cisco Catalyst (IOS XE), served by ztp-cli. Runs in Guest Shell.
+# Python 3 + stdlib + Cisco's on-box `cli` module only. Idempotent: it runs again
+# after the image install reload and skips the image step once the version matches.
+# NOTE: no dollar signs in this file except template placeholders (string.Template).
+import json
+import re
+import sys
+import urllib.request
+
+from cli import cli, configure
+
+# ---- filled in by the server ------------------------------------------------
+SERVER = $server
+IMAGE_NAME = $image_name
+IMAGE_URL = $image_url
+IMAGE_SIZE = $image_size
+IMAGE_MD5 = $image_md5
+CONFIG_NAME = $config_name
+CONFIG_URL = $config_url
+CONFIG_MD5 = $config_md5
+TARGET_VERSION = $target_version
+
+# ---- IOS XE commands: all in one place, UNVERIFIED on hardware ---------------
+CMD_SHOW_VERSION = "show version"
+CMD_DIR_FLASH = "dir flash:"
+CMD_COPY = "copy {url} flash:{name}"
+CMD_VERIFY = "verify /md5 flash:{name} {md5}"
+CMD_INSTALL = "install add file flash:{name} activate commit prompt-level none"
+CMD_APPLY_CONFIG = "copy flash:{name} running-config"
+CMD_SAVE = "write memory"
+CFG_PROMPT_QUIET = "file prompt quiet"
+CFG_PROMPT_NORMAL = "no file prompt quiet"
+
+EVENT_TIMEOUT = 3  # seconds; reporting is best effort
+FAILURE_RE = re.compile(r"%?error|fail|timed out|no such file|unable|cannot", re.I)
+
+SERIAL = "unknown"
+
+
+class Abort(Exception):
+    pass
+
+
+# ---- device interaction (fake these in tests) -------------------------------
+def run(cmd):
+    print("ztp: > " + cmd)
+    out = cli(cmd)
+    return out if isinstance(out, str) else str(out)
+
+
+def report(stage, message=""):
+    """Best-effort progress event. Must never raise."""
+    print("ztp: [{}] {}".format(stage, message))
+    try:
+        body = json.dumps({"serial": SERIAL, "stage": stage, "message": message}).encode()
+        req = urllib.request.Request(SERVER + "/event", data=body, headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=EVENT_TIMEOUT).close()
+    except Exception:
+        pass
+
+
+# ---- logic -------------------------------------------------------------------
+def normalize(version):
+    """17.09.04a (image filename) and 17.9.4a (IOS banner) compare equal."""
+    return re.sub(r"\b0+(\d)", r"\1", version.strip()).lower()
+
+
+def running_version(show_version):
+    m = re.search(r"Cisco IOS XE Software, Version (\S+)", show_version) or re.search(r"Version (\S+?),", show_version)
+    return m.group(1) if m else None
+
+
+def free_flash_bytes(dir_output):
+    m = re.search(r"\((\d+) bytes free\)", dir_output)
+    return int(m.group(1)) if m else None
+
+
+def failed(output):
+    return FAILURE_RE.search(output) is not None
+
+
+def copy_to_flash(url, name, md5, stage):
+    report(stage, "copying " + name)
+    out = run(CMD_COPY.format(url=url, name=name))
+    if failed(out):
+        raise Abort("copy of {} failed: {}".format(name, out.strip()[-300:]))
+    out = run(CMD_VERIFY.format(name=name, md5=md5))
+    if "verified" not in out.lower() or failed(out):
+        raise Abort("MD5 verification of {} failed: {}".format(name, out.strip()[-300:]))
+
+
+def image_step(show_version):
+    current = running_version(show_version)
+    if current and normalize(current) == normalize(TARGET_VERSION):
+        report("image_skip", "already on " + current)
+        return False
+    free = free_flash_bytes(run(CMD_DIR_FLASH))
+    if free is None:
+        print("ztp: warning: cannot read free flash space, continuing")
+    elif free < IMAGE_SIZE:
+        raise Abort("insufficient flash: {} bytes free, image needs {}".format(free, IMAGE_SIZE))
+    copy_to_flash(IMAGE_URL, IMAGE_NAME, IMAGE_MD5, "image_downloading")
+    report("image_verified", IMAGE_NAME)
+    report("image_installing", "installing {} (current {}); device will reload".format(IMAGE_NAME, current))
+    out = run(CMD_INSTALL.format(name=IMAGE_NAME))  # at most once per run
+    if failed(out):
+        raise Abort("install failed: " + out.strip()[-300:])
+    return True
+
+
+def config_step():
+    copy_to_flash(CONFIG_URL, CONFIG_NAME, CONFIG_MD5, "config_downloading")
+    out = run(CMD_APPLY_CONFIG.format(name=CONFIG_NAME))
+    if failed(out):
+        raise Abort("applying config failed: " + out.strip()[-300:])
+    configure(CFG_PROMPT_NORMAL)
+    run(CMD_SAVE)
+    report("config_applied", CONFIG_NAME)
+
+
+def main():
+    global SERIAL
+    try:
+        show_version = run(CMD_SHOW_VERSION)
+        m = re.search(r"System Serial Number\s*:\s*(\S+)", show_version)
+        SERIAL = m.group(1) if m else "unknown"
+        model = re.search(r"Model Number\s*:\s*(\S+)", show_version)
+        report("started", "model={} version={}".format(model.group(1) if model else "?", running_version(show_version)))
+        configure(CFG_PROMPT_QUIET)  # no interactive confirmations from copy/install
+        if image_step(show_version):
+            return 0  # device reloads; ZTP runs this script again afterwards
+        config_step()
+        report("complete", "provisioning finished")
+        return 0
+    except Exception as e:  # never reload on a failed or unverified step
+        report("failed", str(e))
+        print("ztp: FAILED: {}".format(e))
+        return 1
+
+
+if "_ZTP_NO_AUTORUN" not in globals():
+    sys.exit(main())

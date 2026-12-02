@@ -1,0 +1,125 @@
+"""Run the rendered device script against a fake on-box `cli` module."""
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from ztp.files import ServedFile
+from ztp.server import App, render_script
+
+SHOW_VERSION = """Cisco IOS XE Software, Version {ver}
+Cisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 17.9.4a, RELEASE
+Model Number                       : C9300-24P
+System Serial Number               : FCW1234ABCD
+"""
+
+
+class Device:
+    def __init__(self, version="17.06.01", free=10**10, md5_ok=True, copy_ok=True, install_ok=True):
+        self.version, self.free = version, free
+        self.md5_ok, self.copy_ok, self.install_ok = md5_ok, copy_ok, install_ok
+        self.cmds, self.configs = [], []
+
+    def cli(self, cmd):
+        self.cmds.append(cmd)
+        if cmd.startswith("show version"):
+            return SHOW_VERSION.format(ver=self.version)
+        if cmd.startswith("dir flash:"):
+            return f"11353194496 bytes total ({self.free} bytes free)"
+        if cmd.startswith("copy http"):
+            return "[OK - 1234 bytes]" if self.copy_ok else "%Error opening http://x (Connection timed out)"
+        if cmd.startswith("verify /md5"):
+            return "Verified (flash:x) = abc" if self.md5_ok else "%Error verifying flash:x\nComputed = a\nExpected = b"
+        if cmd.startswith("install add"):
+            return "SUCCESS: install_add_activate_commit" if self.install_ok else "FAILED: install_add_activate_commit"
+        return "[OK]"
+
+    def configure(self, c):
+        self.configs.append(c)
+
+    def count(self, prefix):
+        return sum(c.startswith(prefix) for c in self.cmds)
+
+
+@pytest.fixture
+def app(tmp_path):
+    img, cfg = tmp_path / "cat9k_iosxe.17.09.04a.SPA.bin", tmp_path / "day0.cfg"
+    img.write_bytes(b"i" * 5000)
+    cfg.write_text("hostname x\n")
+    return App(ServedFile.from_path(img), ServedFile.from_path(cfg), "17.09.04a")
+
+
+def load(app, dev, monkeypatch, capture_events=True):
+    mod = types.ModuleType("cli")
+    mod.cli, mod.configure, mod.configurep = dev.cli, dev.configure, dev.configure
+    monkeypatch.setitem(sys.modules, "cli", mod)
+    ns = {"_ZTP_NO_AUTORUN": True, "__name__": "ztp_script"}
+    exec(compile(render_script(app, "127.0.0.1:1"), "ztp.py", "exec"), ns)
+    dev.events = []
+    if capture_events:
+        ns["report"] = lambda stage, msg="": dev.events.append(stage)
+    return ns
+
+
+def test_renders_and_compiles(app):
+    compile(render_script(app, "10.0.0.1:8080"), "ztp.py", "exec")
+
+
+def test_skip_image_when_version_matches(app, monkeypatch):
+    dev = Device(version="17.09.04a")  # IOS banner may show 17.9.4a; normalised
+    assert load(app, dev, monkeypatch)["main"]() == 0
+    assert dev.count("install") == 0 and dev.count("copy http://127.0.0.1:1/image") == 0
+    assert dev.count("copy flash:day0.cfg running-config") == 1 and dev.count("write memory") == 1
+    assert dev.events == ["started", "image_skip", "config_downloading", "config_applied", "complete"]
+
+
+def test_skip_image_with_unpadded_version(app, monkeypatch):
+    dev = Device(version="17.9.4a")
+    assert load(app, dev, monkeypatch)["main"]() == 0
+    assert dev.count("install") == 0
+
+
+def test_install_exactly_once_when_version_differs(app, monkeypatch):
+    dev = Device(version="17.06.01")
+    assert load(app, dev, monkeypatch)["main"]() == 0
+    assert dev.count("install add file flash:cat9k_iosxe.17.09.04a.SPA.bin activate commit") == 1
+    assert dev.count("verify /md5 flash:cat9k_iosxe.17.09.04a.SPA.bin " + app.image.md5) == 1
+    assert dev.count("write memory") == 0 and "config_applied" not in dev.events  # reload ends this run
+
+
+def test_abort_on_md5_mismatch(app, monkeypatch):
+    dev = Device(md5_ok=False)
+    assert load(app, dev, monkeypatch)["main"]() == 1
+    assert dev.count("install") == 0 and dev.events[-1] == "failed"
+
+
+def test_abort_on_insufficient_space(app, monkeypatch):
+    dev = Device(free=100)
+    assert load(app, dev, monkeypatch)["main"]() == 1
+    assert dev.count("copy http") == 0 and dev.count("install") == 0
+
+
+def test_abort_on_copy_failure_and_install_failure(app, monkeypatch):
+    dev = Device(copy_ok=False)
+    assert load(app, dev, monkeypatch)["main"]() == 1 and dev.count("install") == 0
+    dev = Device(install_ok=False)
+    assert load(app, dev, monkeypatch)["main"]() == 1 and dev.count("install") == 1
+
+
+def test_event_failures_do_not_break_provisioning(app, monkeypatch):
+    dev = Device(version="17.09.04a")
+    ns = load(app, dev, monkeypatch, capture_events=False)  # real report(): server unreachable
+    assert ns["main"]() == 0
+
+
+def test_build_pyz_runs_isolated(tmp_path):
+    root = Path(__file__).resolve().parent.parent
+    pyz = tmp_path / "ztp.pyz"
+    subprocess.run(["bash", str(root / "scripts/build.sh"), str(pyz)], check=True, capture_output=True)
+    out = subprocess.run([sys.executable, "-I", str(pyz), "--version"], check=True, capture_output=True, text=True).stdout
+    assert out.startswith("ztp ")
+    code = "import sys;sys.path.insert(0,sys.argv[1]);from ztp.server import _template;print(len(_template()))"
+    n = subprocess.run([sys.executable, "-I", "-c", code, str(pyz)], check=True, capture_output=True, text=True).stdout
+    assert int(n) > 1000
