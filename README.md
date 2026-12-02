@@ -33,6 +33,20 @@ File names may only contain letters, digits and `. _ + -`. It runs until Ctrl-C 
 
 Endpoints (exact paths only, nothing else is served): `GET /ztp.py`, `GET /image/<image-name>`, `GET /config/<config-name>`, `POST /event`.
 
+## Running as a systemd service
+
+```
+sudo install -d /opt/ztp
+sudo install -m 755 ztp.pyz /opt/ztp/
+sudo install -m 644 cat9k_iosxe.17.09.04a.SPA.bin day0.cfg /opt/ztp/
+sudo cp examples/ztp.service /etc/systemd/system/   # edit the --image/--config names first
+sudo systemctl daemon-reload
+sudo systemctl enable --now ztp
+journalctl -u ztp -f
+```
+
+To serve a different image or config, edit the unit (`sudo systemctl edit --full ztp`) and `sudo systemctl restart ztp`. Files must stay world-readable because the unit runs as a dynamic user.
+
 ## dnsmasq setup (you do this)
 
 The tool does not generate or check dnsmasq config. Example that gives Cisco devices their own range, selected by option 60 (Vendor Class Identifier):
