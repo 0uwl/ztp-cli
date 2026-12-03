@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from ztp.files import ServedFile
+from ztp.files import Plan, ServedFile
 from ztp.server import App, render_script
 
 SHOW_VERSION = """Cisco IOS XE Software, Version {ver}
@@ -48,18 +48,19 @@ def app(tmp_path):
     img, cfg = tmp_path / "cat9k_iosxe.17.09.04a.SPA.bin", tmp_path / "day0.cfg"
     img.write_bytes(b"i" * 5000)
     cfg.write_text("hostname x\n")
-    return App(ServedFile.from_path(img), ServedFile.from_path(cfg), "17.09.04a")
+    return App(Plan(ServedFile.from_path(img), ServedFile.from_path(cfg), "17.09.04a"))
 
 
-def load(app, dev, monkeypatch, capture_events=True):
+def load(app, dev, monkeypatch, capture_events=True, plan=None):
     mod = types.ModuleType("cli")
     mod.cli, mod.configure, mod.configurep = dev.cli, dev.configure, dev.configure
     monkeypatch.setitem(sys.modules, "cli", mod)
     ns = {"_ZTP_NO_AUTORUN": True, "__name__": "ztp_script"}
     exec(compile(render_script(app, "127.0.0.1:1"), "ztp.py", "exec"), ns)
-    dev.events = []
+    ns["fetch_plan"] = lambda: (plan or app.default).as_json()
+    dev.events, dev.extras = [], []
     if capture_events:
-        ns["report"] = lambda stage, msg="": dev.events.append(stage)
+        ns["report"] = lambda stage, msg="", **kw: (dev.events.append(stage), dev.extras.append(kw))
     return ns
 
 
@@ -72,7 +73,17 @@ def test_skip_image_when_version_matches(app, monkeypatch):
     assert load(app, dev, monkeypatch)["main"]() == 0
     assert dev.count("install") == 0 and dev.count("copy http://127.0.0.1:1/image") == 0
     assert dev.count("copy flash:day0.cfg running-config") == 1 and dev.count("write memory") == 1
+    assert dev.extras[0] == {"model": "C9300-24P", "version": "17.09.04a"}
     assert dev.events == ["started", "image_skip", "config_downloading", "config_applied", "complete"]
+
+
+def test_no_config_assigned_skips_config(app, monkeypatch):
+    dev = Device(version="17.09.04a")
+    plan = Plan(app.default.image, None, "17.09.04a")
+    assert load(app, dev, monkeypatch, plan=plan)["main"]() == 0
+    assert dev.count("copy flash:") == 0 and dev.count("write memory") == 0
+    assert dev.events == ["started", "image_skip", "config_skip", "complete"]
+    assert dev.configs[-1] == "no file prompt quiet"
 
 
 def test_skip_image_with_unpadded_version(app, monkeypatch):
@@ -85,7 +96,7 @@ def test_install_exactly_once_when_version_differs(app, monkeypatch):
     dev = Device(version="17.06.01")
     assert load(app, dev, monkeypatch)["main"]() == 0
     assert dev.count("install add file flash:cat9k_iosxe.17.09.04a.SPA.bin activate commit") == 1
-    assert dev.count("verify /md5 flash:cat9k_iosxe.17.09.04a.SPA.bin " + app.image.md5) == 1
+    assert dev.count("verify /md5 flash:cat9k_iosxe.17.09.04a.SPA.bin " + app.default.image.md5) == 1
     assert dev.count("write memory") == 0 and "config_applied" not in dev.events  # reload ends this run
 
 
@@ -123,3 +134,11 @@ def test_build_pyz_runs_isolated(tmp_path):
     code = "import sys;sys.path.insert(0,sys.argv[1]);from ztp.server import _template;print(len(_template()))"
     n = subprocess.run([sys.executable, "-I", "-c", code, str(pyz)], check=True, capture_output=True, text=True).stdout
     assert int(n) > 1000
+
+
+def test_config_only_never_upgrades(app, monkeypatch):
+    dev = Device(version="17.06.01")  # differs from anything, but no image is assigned
+    plan = Plan(None, app.default.config, None)
+    assert load(app, dev, monkeypatch, plan=plan)["main"]() == 0
+    assert dev.count("install") == 0 and dev.count("dir flash:") == 0
+    assert dev.events == ["started", "image_skip", "config_downloading", "config_applied", "complete"]

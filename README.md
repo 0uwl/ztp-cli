@@ -14,8 +14,11 @@ Download `ztp.pyz` from the GitHub Releases page (or run `scripts/build.sh`), co
 
 | Option | Meaning |
 |---|---|
-| `--image PATH` | software image to serve (required) |
-| `--config PATH` | plain IOS CLI config to serve (required) |
+| `--image PATH` | software image to serve (default: `$ZTP_IMAGE`). Without `--config` devices are only upgraded, no config is applied |
+| `--md5 HEX` | expected MD5 of `--image`, copied from Cisco's download page. Startup fails if the file doesn't match. Without it the tool hashes the file itself, which cannot detect an image that was already corrupt when downloaded (the device would verify the corrupt copy against its own hash and install it) |
+| `--config PATH` | plain IOS CLI config to serve (default: `$ZTP_CONFIG`). Without `--image` devices are only configured, never upgraded. At least one of `--image`/`--config` is required unless `--devices` is used |
+| `--devices CSV` | per-device files, one line per device: `serial,image[,md5[,config]]` (leave md5 empty to skip it: `FOC1,a.bin,,day0.cfg`). `#` comments and blank lines are ignored, relative paths are relative to the CSV, serials are case-insensitive. A line without a config skips the config step for that device. With this option `--image`/`--config` become optional defaults for serials not in the CSV |
+| `--exclusive` | with `--devices`: serials not in the CSV are refused (404 on `/plan`, the script reports `failed`) instead of getting the defaults |
 | `--bind ADDR` | default `0.0.0.0` |
 | `--port N` | default `8080` |
 | `--version-override STR` | target version; default is parsed from the image filename (`17.09.04a` from `cat9k_iosxe.17.09.04a.SPA.bin`). Startup fails if it cannot be parsed and no override is given, so a reload loop is impossible |
@@ -31,7 +34,7 @@ File names may only contain letters, digits and `. _ + -`. It runs until Ctrl-C 
 3. Script reports `started`. If the running version differs from the target: checks free flash, `GET /image/<name>`, `verify /md5`, `install add ... activate commit`. The device reloads.
 4. After the reload ZTP runs again. The version now matches, so the script skips the image and does `GET /config/<name>`, verifies MD5, copies it to `running-config`, `write memory`, reports `complete`.
 
-Endpoints (exact paths only, nothing else is served): `GET /ztp.py`, `GET /image/<image-name>`, `GET /config/<config-name>`, `POST /event`.
+Endpoints (exact paths only, nothing else is served): `GET /ztp.py`, `GET /plan?serial=<serial>` (JSON: which image/config this serial gets; the script fetches it right after reporting `started`), `GET /image/<image-name>`, `GET /config/<config-name>`, `POST /event`.
 
 ## Running as a systemd service
 
@@ -85,12 +88,19 @@ There is no authentication and no TLS: plain HTTP, meant only for an isolated pr
 
 ## Logging and troubleshooting
 
+Log lines are prefixed with the device's serial number. Only the first lines, before the script has reported in, show the IP, because the server doesn't know the serial yet. The `DEVICE registered` line links the two once. The registry is in memory only.
+
 ```
 2026-12-02 17:10:03 INFO  192.168.50.101  first contact
-2026-12-02 17:10:03 INFO  192.168.50.101  GET /ztp.py  200  4.1 KB  0.01s
-2026-12-02 17:10:05 INFO  192.168.50.101  GET /image/cat9k_iosxe.17.09.04a.SPA.bin  200  started, 1.2 GB
-2026-12-02 17:12:41 INFO  192.168.50.101  GET /image/cat9k_iosxe.17.09.04a.SPA.bin  200  complete, 1.2 GB in 156s (62 MB/s)
-2026-12-02 17:20:10 INFO  192.168.50.101  EVENT serial=FCW1234ABCD stage=config_applied msg="..."
+2026-12-02 17:10:03 INFO  192.168.50.101  GET /ztp.py  200  6.0 KB  0.01s
+2026-12-02 17:10:03 INFO  192.168.50.101  STATE script fetched (server address 192.168.50.1:8080)
+2026-12-02 17:10:05 INFO  192.168.50.101  DEVICE registered serial=FCW1234ABCD model=C9300-24P version=17.6.1
+2026-12-02 17:10:05 INFO  FCW1234ABCD  EVENT stage=started msg="model=C9300-24P version=17.6.1"
+2026-12-02 17:10:05 INFO  FCW1234ABCD  PLAN image=cat9k_iosxe.17.09.04a.SPA.bin config=day0.cfg
+2026-12-02 17:10:06 INFO  FCW1234ABCD  GET /image/cat9k_iosxe.17.09.04a.SPA.bin  200  started, 1.2 GB
+2026-12-02 17:12:41 INFO  FCW1234ABCD  GET /image/cat9k_iosxe.17.09.04a.SPA.bin  200  complete, 1.2 GB in 156s (62 MB/s)
+2026-12-02 17:12:41 INFO  FCW1234ABCD  STATE image fetched
+2026-12-02 17:20:10 INFO  FCW1234ABCD  EVENT stage=config_applied msg="day0.cfg"
 ```
 
 | Symptom | Meaning |
@@ -103,7 +113,7 @@ There is no authentication and no TLS: plain HTTP, meant only for an isolated pr
 
 ### Event callbacks
 
-The script POSTs JSON progress events (`started`, `image_skip`, `image_downloading`, `image_verified`, `image_installing`, `config_downloading`, `config_applied`, `complete`, `failed`) to `/event` with a 3 s timeout; a failure to report never fails provisioning. **Unverified:** Guest Shell may have no usable network path to the server during ZTP, in which case no events arrive. No fallback is implemented.
+The script POSTs JSON progress events (`started`, `image_skip`, `image_downloading`, `image_verified`, `image_installing`, `config_downloading`, `config_applied`, `config_skip`, `complete`, `failed`) to `/event` with a 3 s timeout; a failure to report never fails provisioning. **Unverified:** Guest Shell may have no usable network path to the server during ZTP, in which case no events arrive. No fallback is implemented.
 
 ## Notes and deviations
 

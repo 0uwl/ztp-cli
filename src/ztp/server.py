@@ -10,9 +10,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from string import Template
 from typing import Dict, Optional, Set, Tuple
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
-from .files import CHUNK, ServedFile
+from .files import CHUNK, Plan, ServedFile
 
 MAX_EVENT_BYTES = 64 * 1024
 ABORTS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
@@ -46,6 +46,7 @@ class Clients:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._seen: Dict[str, Set[str]] = {}
+        self._devices: Dict[str, Dict[str, str]] = {}  # ip -> serial/model/version
 
     def mark(self, ip: str, key: str) -> Tuple[bool, bool]:
         """Record a milestone. Returns (first_contact, first_time_for_key)."""
@@ -57,21 +58,42 @@ class Clients:
             return first, new
 
 
+    def register(self, ip: str, serial: str, model: str, version: str) -> bool:
+        """Remember a device by IP. Returns True if it is new or changed."""
+        info = {"serial": serial, "model": model, "version": version}
+        with self._lock:
+            changed = self._devices.get(ip) != info
+            self._devices[ip] = info
+            return changed
+
+    def who(self, ip: str) -> str:
+        """Serial if the device at `ip` has reported in, else the IP."""
+        with self._lock:
+            return self._devices.get(ip, {}).get("serial", ip)
+
+
 @dataclass
 class App:
-    image: ServedFile
-    config: ServedFile
-    version: str
+    default: Optional[Plan] = None  # for serials not in `devices`
     advertise: Optional[str] = None
+    devices: Dict[str, Plan] = field(default_factory=dict)  # serial (upper case) -> plan
+    exclusive: bool = False  # refuse serials not in `devices`
     clients: Clients = field(default_factory=Clients)
     routes: Dict[str, Tuple[str, Optional[ServedFile]]] = field(init=False)
 
     def __post_init__(self) -> None:
-        self.routes = {
-            "/ztp.py": ("script", None),
-            "/image/" + quote(self.image.name): ("image", self.image),
-            "/config/" + quote(self.config.name): ("config", self.config),
-        }
+        self.routes = {"/ztp.py": ("script", None)}
+        for plan in [self.default, *self.devices.values()]:
+            for kind, sf in (("image", plan and plan.image), ("config", plan and plan.config)):
+                if sf is None:
+                    continue
+                key = f"/{kind}/{quote(sf.name)}"
+                if key in self.routes and self.routes[key][1] != sf:
+                    raise ValueError(f"two different {kind} files are named {sf.name}")
+                self.routes[key] = (kind, sf)
+
+    def plan_for(self, serial: str) -> Optional[Plan]:
+        return self.devices.get(serial.upper()) or (None if self.exclusive else self.default)
 
 
 def _template() -> str:
@@ -80,19 +102,7 @@ def _template() -> str:
 
 
 def render_script(app: App, host: str) -> str:
-    base = f"http://{host}"
-    j = json.dumps  # JSON string literals are valid Python string literals
-    return Template(_template()).substitute(
-        server=j(base),
-        image_name=j(app.image.name),
-        image_url=j(f"{base}/image/{quote(app.image.name)}"),
-        image_size=str(app.image.size),
-        image_md5=j(app.image.md5),
-        config_name=j(app.config.name),
-        config_url=j(f"{base}/config/{quote(app.config.name)}"),
-        config_md5=j(app.config.md5),
-        target_version=j(app.version),
-    )
+    return Template(_template()).substitute(server=json.dumps(f"http://{host}"))  # JSON string == Python literal
 
 
 class ZtpServer(ThreadingHTTPServer):
@@ -120,12 +130,15 @@ class Handler(BaseHTTPRequestHandler):
         if not head:
             self.wfile.write(body)
 
+    def _who(self) -> str:
+        return self.server.app.clients.who(self.client_address[0])
+
     def _touch(self, key: str) -> bool:
         """Log first contact; return True the first time this client hits `key`."""
         ip = self.client_address[0]
         first, new = self.server.app.clients.mark(ip, key)
         if first:
-            log(f"{ip}  first contact")
+            log(f"{self._who()}  first contact")
         return new
 
     # -- GET / HEAD ------------------------------------------------------
@@ -136,17 +149,20 @@ class Handler(BaseHTTPRequestHandler):
         self._serve(head=False)
 
     def _serve(self, head: bool) -> None:
-        app, ip = self.server.app, self.client_address[0]
+        app = self.server.app
         method = "HEAD" if head else "GET"
         path = urlsplit(self.path).path
         shown = clean(self.path)
         t0 = time.monotonic()
         self._touch("contact")
         try:
+            if path == "/plan":
+                self._plan(app, head, shown)
+                return
             route = app.routes.get(path)
             if route is None:
                 self._reply(404, b"not found\n", head=head)
-                log(f"{ip}  {method} {shown}  404", "WARN")
+                log(f"{self._who()}  {method} {shown}  404", "WARN")
                 return
             kind, sf = route
             if sf is not None:
@@ -157,28 +173,42 @@ class Handler(BaseHTTPRequestHandler):
                 host = "%s:%d" % self.connection.getsockname()[:2]
             if not HOST_RE.fullmatch(host):
                 self._reply(400, b"bad Host header\n", head=head)
-                log(f"{ip}  {method} {shown}  400  bad Host header", "WARN")
+                log(f"{self._who()}  {method} {shown}  400  bad Host header", "WARN")
                 return
             body = render_script(app, host).encode()
             self._reply(200, body, "text/x-python; charset=utf-8", head)
-            log(f"{ip}  {method} {shown}  200  {fmt_size(len(body))}  {time.monotonic() - t0:.2f}s")
+            log(f"{self._who()}  {method} {shown}  200  {fmt_size(len(body))}  {time.monotonic() - t0:.2f}s")
             if not head and self._touch("script"):
-                log(f"{ip}  STATE script fetched (server address {host})")
+                log(f"{self._who()}  STATE script fetched (server address {host})")
         except ABORTS:
             self.close_connection = True
-            log(f"{ip}  {method} {shown}  aborted", "WARN")
+            log(f"{self._who()}  {method} {shown}  aborted", "WARN")
+
+    def _plan(self, app: App, head: bool, shown: str) -> None:
+        serial = parse_qs(urlsplit(self.path).query).get("serial", [""])[0]
+        if not re.fullmatch(r"[A-Za-z0-9]{1,32}", serial):
+            self._reply(400, b"bad serial\n", head=head)
+            log(f"{self._who()}  GET {shown}  400", "WARN")
+            return
+        plan = app.plan_for(serial)
+        if plan is None:
+            self._reply(404, b"no plan for this serial\n", head=head)
+            log(f"{self._who()}  GET {shown}  404  serial not in device list", "WARN")
+            return
+        self._reply(200, json.dumps(plan.as_json()).encode(), "application/json", head)
+        img, cfg = plan.image and plan.image.name, plan.config and plan.config.name
+        log(f"{self._who()}  PLAN image={img} config={cfg}")
 
     def _send_file(self, kind: str, sf: ServedFile, head: bool, shown: str) -> None:
-        ip = self.client_address[0]
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Length", str(sf.size))
         self.end_headers()
         if head:
-            log(f"{ip}  HEAD {shown}  200")
+            log(f"{self._who()}  HEAD {shown}  200")
             return
         if kind == "image":
-            log(f"{ip}  GET {shown}  200  started, {fmt_size(sf.size)}")
+            log(f"{self._who()}  GET {shown}  200  started, {fmt_size(sf.size)}")
         t0, sent = time.monotonic(), 0
         try:
             with open(sf.path, "rb") as f:
@@ -187,16 +217,16 @@ class Handler(BaseHTTPRequestHandler):
                     sent += len(chunk)
         except ABORTS:
             self.close_connection = True
-            log(f"{ip}  GET {shown}  aborted by client after {fmt_size(sent)} of {fmt_size(sf.size)}", "WARN")
+            log(f"{self._who()}  GET {shown}  aborted by client after {fmt_size(sent)} of {fmt_size(sf.size)}", "WARN")
             return
         dt = max(time.monotonic() - t0, 1e-6)
         if sent != sf.size:  # file changed on disk while serving
             self.close_connection = True
-            log(f"{ip}  GET {shown}  short read, {sent} of {sf.size} bytes", "ERROR")
+            log(f"{self._who()}  GET {shown}  short read, {sent} of {sf.size} bytes", "ERROR")
             return
-        log(f"{ip}  GET {shown}  200  complete, {fmt_size(sent)} in {dt:.0f}s ({sent / dt / 1e6:.0f} MB/s)")
+        log(f"{self._who()}  GET {shown}  200  complete, {fmt_size(sent)} in {dt:.0f}s ({sent / dt / 1e6:.0f} MB/s)")
         if self._touch(kind):
-            log(f"{ip}  STATE {kind} fetched")
+            log(f"{self._who()}  STATE {kind} fetched")
 
     # -- POST /event -----------------------------------------------------
     def do_POST(self) -> None:
@@ -206,7 +236,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if urlsplit(self.path).path != "/event":
                 self._reply(404, b"not found\n")
-                log(f"{ip}  POST {clean(self.path)}  404", "WARN")
+                log(f"{self._who()}  POST {clean(self.path)}  404", "WARN")
                 return
             try:
                 n = int(self.headers.get("Content-Length", ""))
@@ -217,11 +247,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("need a JSON object with a string 'stage'")
             except ValueError as e:  # includes JSONDecodeError and UnicodeDecodeError
                 self._reply(400, b"bad event\n")
-                log(f"{ip}  POST /event  400  {clean(str(e))}", "WARN")
+                log(f"{self._who()}  POST /event  400  {clean(str(e))}", "WARN")
                 return
-            serial = clean(str(data.get("serial", "?")))
             msg = clean(str(data.get("message", "")))
-            log(f"{ip}  EVENT serial={serial} stage={clean(data['stage'])} msg={json.dumps(msg)}")
+            if isinstance(data.get("serial"), str) and data["serial"] != "unknown":
+                f = [clean(str(data.get(k, "?"))) for k in ("serial", "model", "version")]
+                if self.server.app.clients.register(ip, *f):
+                    log(f"{ip}  DEVICE registered serial={f[0]} model={f[1]} version={f[2]}")
+            log(f"{self._who()}  EVENT stage={clean(data['stage'])} msg={json.dumps(msg)}")
             self._reply(200, b"ok\n")
         except ABORTS:
-            log(f"{ip}  POST /event  aborted", "WARN")
+            log(f"{self._who()}  POST /event  aborted", "WARN")
