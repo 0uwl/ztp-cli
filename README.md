@@ -14,8 +14,8 @@ Download `ztp.pyz` from the GitHub Releases page (or run `scripts/build.sh`), co
 
 | Option | Meaning |
 |---|---|
-| `--image PATH` | software image to serve (required) |
-| `--config PATH` | plain IOS CLI config to serve (required) |
+| `--image PATH` | software image to serve (default: `$ZTP_IMAGE`; one of the two is required) |
+| `--config PATH` | plain IOS CLI config to serve (default: `$ZTP_CONFIG`; one of the two is required) |
 | `--bind ADDR` | default `0.0.0.0` |
 | `--port N` | default `8080` |
 | `--version-override STR` | target version; default is parsed from the image filename (`17.09.04a` from `cat9k_iosxe.17.09.04a.SPA.bin`). Startup fails if it cannot be parsed and no override is given, so a reload loop is impossible |

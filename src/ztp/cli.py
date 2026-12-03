@@ -39,8 +39,8 @@ def local_ipv4s() -> List[str]:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ztp", description="HTTP side of Zero Touch Provisioning for Cisco Catalyst (IOS XE).")
-    p.add_argument("--image", required=True, type=Path, metavar="PATH", help="software image to serve")
-    p.add_argument("--config", required=True, type=Path, metavar="PATH", help="IOS CLI config to serve")
+    p.add_argument("--image", default=os.environ.get("ZTP_IMAGE") or None, type=Path, metavar="PATH", help="software image to serve (default: $ZTP_IMAGE)")
+    p.add_argument("--config", default=os.environ.get("ZTP_CONFIG") or None, type=Path, metavar="PATH", help="IOS CLI config to serve (default: $ZTP_CONFIG)")
     p.add_argument("--bind", default="0.0.0.0", metavar="ADDR", help="bind address (default: 0.0.0.0)")
     p.add_argument("--port", default=8080, type=int, metavar="N", help="port (default: 8080)")
     p.add_argument("--version-override", metavar="STR", help="target version (default: parsed from image filename)")
@@ -50,7 +50,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    for label in ("image", "config"):
+        if getattr(args, label) is None:
+            parser.error(f"--{label} or ZTP_{label.upper()} is required")
 
     for label, path in (("image", args.image), ("config", args.config)):
         if not path.is_file():
