@@ -49,11 +49,11 @@ def run(cmd):
     return out if isinstance(out, str) else str(out)
 
 
-def report(stage, message=""):
+def report(stage, message="", **extra):
     """Best-effort progress event. Must never raise."""
     print("ztp: [{}] {}".format(stage, message))
     try:
-        body = json.dumps({"serial": SERIAL, "stage": stage, "message": message}).encode()
+        body = json.dumps(dict(extra, serial=SERIAL, stage=stage, message=message)).encode()
         req = urllib.request.Request(SERVER + "/event", data=body, headers={"Content-Type": "application/json"})
         urllib.request.urlopen(req, timeout=EVENT_TIMEOUT).close()
     except Exception:
@@ -126,7 +126,9 @@ def main():
         m = re.search(r"System Serial Number\s*:\s*(\S+)", show_version)
         SERIAL = m.group(1) if m else "unknown"
         model = re.search(r"Model Number\s*:\s*(\S+)", show_version)
-        report("started", "model={} version={}".format(model.group(1) if model else "?", running_version(show_version)))
+        model = model.group(1) if model else "?"
+        version = running_version(show_version) or "?"
+        report("started", "model={} version={}".format(model, version), model=model, version=version)
         configure(CFG_PROMPT_QUIET)  # no interactive confirmations from copy/install
         if image_step(show_version):
             return 0  # device reloads; ZTP runs this script again afterwards

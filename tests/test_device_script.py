@@ -57,9 +57,9 @@ def load(app, dev, monkeypatch, capture_events=True):
     monkeypatch.setitem(sys.modules, "cli", mod)
     ns = {"_ZTP_NO_AUTORUN": True, "__name__": "ztp_script"}
     exec(compile(render_script(app, "127.0.0.1:1"), "ztp.py", "exec"), ns)
-    dev.events = []
+    dev.events, dev.extras = [], []
     if capture_events:
-        ns["report"] = lambda stage, msg="": dev.events.append(stage)
+        ns["report"] = lambda stage, msg="", **kw: (dev.events.append(stage), dev.extras.append(kw))
     return ns
 
 
@@ -72,6 +72,7 @@ def test_skip_image_when_version_matches(app, monkeypatch):
     assert load(app, dev, monkeypatch)["main"]() == 0
     assert dev.count("install") == 0 and dev.count("copy http://127.0.0.1:1/image") == 0
     assert dev.count("copy flash:day0.cfg running-config") == 1 and dev.count("write memory") == 1
+    assert dev.extras[0] == {"model": "C9300-24P", "version": "17.09.04a"}
     assert dev.events == ["started", "image_skip", "config_downloading", "config_applied", "complete"]
 
 

@@ -108,7 +108,17 @@ def test_event_ok(served, capsys):
     r, _ = req(served, "POST", "/event", body, {"Content-Type": "application/json"})
     assert r.status == 200
     out = wait_for(capsys, "EVENT")
-    assert "serial=FCW1234ABCD stage=config_applied" in out
+    assert "FCW1234ABCD  EVENT stage=config_applied" in out
+
+
+def test_device_registered_and_serial_in_logs(served, capsys):
+    body = json.dumps({"serial": "FCW1", "stage": "started", "model": "C9300", "version": "17.9.4a"})
+    req(served, "POST", "/event", body)
+    out = wait_for(capsys, "DEVICE registered serial=FCW1 model=C9300 version=17.9.4a")
+    assert served.app.clients.who("127.0.0.1") == "FCW1"
+    req(served, "GET", "/config/day0.cfg")
+    out = wait_for(capsys, "STATE config fetched")
+    assert "FCW1  STATE config fetched" in out and "127.0.0.1  STATE" not in out
 
 
 @pytest.mark.parametrize("body", [b"not json", b"[]", b'{"serial": "x"}', b'{"stage": 5}', b"\xff\xfe", b""])

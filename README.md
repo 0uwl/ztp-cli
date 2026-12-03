@@ -85,12 +85,14 @@ There is no authentication and no TLS: plain HTTP, meant only for an isolated pr
 
 ## Logging and troubleshooting
 
+Log lines are prefixed with the client IP until the device's script reports in (first event), then with its serial number. A `DEVICE registered` line records the IP, serial, model and version once. The registry is in memory only.
+
 ```
 2026-12-02 17:10:03 INFO  192.168.50.101  first contact
 2026-12-02 17:10:03 INFO  192.168.50.101  GET /ztp.py  200  4.1 KB  0.01s
 2026-12-02 17:10:05 INFO  192.168.50.101  GET /image/cat9k_iosxe.17.09.04a.SPA.bin  200  started, 1.2 GB
 2026-12-02 17:12:41 INFO  192.168.50.101  GET /image/cat9k_iosxe.17.09.04a.SPA.bin  200  complete, 1.2 GB in 156s (62 MB/s)
-2026-12-02 17:20:10 INFO  192.168.50.101  EVENT serial=FCW1234ABCD stage=config_applied msg="..."
+2026-12-02 17:20:10 INFO  FCW1234ABCD  EVENT stage=config_applied msg="..."
 ```
 
 | Symptom | Meaning |
