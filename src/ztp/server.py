@@ -149,7 +149,7 @@ class Handler(BaseHTTPRequestHandler):
         self._serve(head=False)
 
     def _serve(self, head: bool) -> None:
-        app, ip = self.server.app, self.client_address[0]
+        app = self.server.app
         method = "HEAD" if head else "GET"
         path = urlsplit(self.path).path
         shown = clean(self.path)
@@ -200,7 +200,6 @@ class Handler(BaseHTTPRequestHandler):
         log(f"{self._who()}  PLAN image={img} config={cfg}")
 
     def _send_file(self, kind: str, sf: ServedFile, head: bool, shown: str) -> None:
-        ip = self.client_address[0]
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Length", str(sf.size))

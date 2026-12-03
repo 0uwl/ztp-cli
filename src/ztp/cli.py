@@ -39,11 +39,18 @@ def local_ipv4s() -> List[str]:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ztp", description="HTTP side of Zero Touch Provisioning for Cisco Catalyst (IOS XE).")
-    p.add_argument("--image", default=os.environ.get("ZTP_IMAGE") or None, type=Path, metavar="PATH", help="software image to serve (default: $ZTP_IMAGE)")
-    p.add_argument("--md5", metavar="HEX", help="expected MD5 of --image from Cisco's download page; startup fails if the file differs (default: computed from the file, which cannot catch a corrupt download)")
-    p.add_argument("--config", default=os.environ.get("ZTP_CONFIG") or None, type=Path, metavar="PATH", help="IOS CLI config to serve (default: $ZTP_CONFIG)")
-    p.add_argument("--devices", type=Path, metavar="CSV", help="per-device files: lines of serial,image[,config] (relative paths are relative to the CSV). A missing config skips the config step")
-    p.add_argument("--exclusive", action="store_true", help="with --devices: refuse serials that are not in the CSV (default: they get --image/--config)")
+    p.add_argument("--image", default=os.environ.get("ZTP_IMAGE") or None, type=Path, metavar="PATH",
+                   help="software image to serve (default: $ZTP_IMAGE)")
+    p.add_argument("--md5", metavar="HEX",
+                   help="expected MD5 of --image from Cisco's download page; startup fails if the file differs "
+                        "(default: computed from the file, which cannot catch a corrupt download)")
+    p.add_argument("--config", default=os.environ.get("ZTP_CONFIG") or None, type=Path, metavar="PATH",
+                   help="IOS CLI config to serve (default: $ZTP_CONFIG)")
+    p.add_argument("--devices", type=Path, metavar="CSV",
+                   help="per-device files: lines of serial,image[,md5[,config]] (relative paths are relative to the CSV). "
+                        "A missing config skips the config step")
+    p.add_argument("--exclusive", action="store_true",
+                   help="with --devices: refuse serials that are not in the CSV (default: they get --image/--config)")
     p.add_argument("--bind", default="0.0.0.0", metavar="ADDR", help="bind address (default: 0.0.0.0)")
     p.add_argument("--port", default=8080, type=int, metavar="N", help="port (default: 8080)")
     p.add_argument("--version-override", metavar="STR", help="target version (default: parsed from image filename)")
@@ -125,7 +132,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     for serial, plan in devices.items():
         print(f"device {serial}: image {plan.image.name} ({plan.version}), config {plan.config.name if plan.config else 'none (skipped)'}")
     if args.devices:
-        print("other serials: " + ("refused (--exclusive)" if args.exclusive else "get the --image/--config defaults" if default else "refused (no defaults)"))
+        others = "refused (--exclusive)" if args.exclusive else "get the --image/--config defaults" if default else "refused (no defaults)"
+        print("other serials: " + others)
     if args.bind == "0.0.0.0":
         print(f"listening on 0.0.0.0:{port} (all interfaces)")
         ips = local_ipv4s()

@@ -2,8 +2,10 @@ import http.client
 import json
 import socket
 import struct
+import sys
 import threading
 import time
+import types
 
 import pytest
 from conftest import IMAGE_NAME
@@ -170,7 +172,6 @@ def test_device_script_fetch_plan_roundtrip(served):
     """The real on-device fetch_plan() against the real server."""
     _, body = req(served, "GET", "/ztp.py", headers={"Host": f"127.0.0.1:{served.port}"})
     ns = {"_ZTP_NO_AUTORUN": True}
-    import sys, types
     sys.modules["cli"] = types.SimpleNamespace(cli=None, configure=None)
     try:
         exec(compile(body, "ztp.py", "exec"), ns)
