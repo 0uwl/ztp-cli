@@ -10,9 +10,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from string import Template
 from typing import Dict, Optional, Set, Tuple
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
-from .files import CHUNK, ServedFile
+from .files import CHUNK, Plan, ServedFile
 
 MAX_EVENT_BYTES = 64 * 1024
 ABORTS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
@@ -74,19 +74,26 @@ class Clients:
 
 @dataclass
 class App:
-    image: ServedFile
-    config: ServedFile
-    version: str
+    default: Optional[Plan] = None  # for serials not in `devices`
     advertise: Optional[str] = None
+    devices: Dict[str, Plan] = field(default_factory=dict)  # serial (upper case) -> plan
+    exclusive: bool = False  # refuse serials not in `devices`
     clients: Clients = field(default_factory=Clients)
     routes: Dict[str, Tuple[str, Optional[ServedFile]]] = field(init=False)
 
     def __post_init__(self) -> None:
-        self.routes = {
-            "/ztp.py": ("script", None),
-            "/image/" + quote(self.image.name): ("image", self.image),
-            "/config/" + quote(self.config.name): ("config", self.config),
-        }
+        self.routes = {"/ztp.py": ("script", None)}
+        for plan in [self.default, *self.devices.values()]:
+            for kind, sf in (("image", plan and plan.image), ("config", plan and plan.config)):
+                if sf is None:
+                    continue
+                key = f"/{kind}/{quote(sf.name)}"
+                if key in self.routes and self.routes[key][1] != sf:
+                    raise ValueError(f"two different {kind} files are named {sf.name}")
+                self.routes[key] = (kind, sf)
+
+    def plan_for(self, serial: str) -> Optional[Plan]:
+        return self.devices.get(serial.upper()) or (None if self.exclusive else self.default)
 
 
 def _template() -> str:
@@ -95,19 +102,7 @@ def _template() -> str:
 
 
 def render_script(app: App, host: str) -> str:
-    base = f"http://{host}"
-    j = json.dumps  # JSON string literals are valid Python string literals
-    return Template(_template()).substitute(
-        server=j(base),
-        image_name=j(app.image.name),
-        image_url=j(f"{base}/image/{quote(app.image.name)}"),
-        image_size=str(app.image.size),
-        image_md5=j(app.image.md5),
-        config_name=j(app.config.name),
-        config_url=j(f"{base}/config/{quote(app.config.name)}"),
-        config_md5=j(app.config.md5),
-        target_version=j(app.version),
-    )
+    return Template(_template()).substitute(server=json.dumps(f"http://{host}"))  # JSON string == Python literal
 
 
 class ZtpServer(ThreadingHTTPServer):
@@ -161,6 +156,9 @@ class Handler(BaseHTTPRequestHandler):
         t0 = time.monotonic()
         self._touch("contact")
         try:
+            if path == "/plan":
+                self._plan(app, head, shown)
+                return
             route = app.routes.get(path)
             if route is None:
                 self._reply(404, b"not found\n", head=head)
@@ -185,6 +183,21 @@ class Handler(BaseHTTPRequestHandler):
         except ABORTS:
             self.close_connection = True
             log(f"{self._who()}  {method} {shown}  aborted", "WARN")
+
+    def _plan(self, app: App, head: bool, shown: str) -> None:
+        serial = parse_qs(urlsplit(self.path).query).get("serial", [""])[0]
+        if not re.fullmatch(r"[A-Za-z0-9]{1,32}", serial):
+            self._reply(400, b"bad serial\n", head=head)
+            log(f"{self._who()}  GET {shown}  400", "WARN")
+            return
+        plan = app.plan_for(serial)
+        if plan is None:
+            self._reply(404, b"no plan for this serial\n", head=head)
+            log(f"{self._who()}  GET {shown}  404  serial not in device list", "WARN")
+            return
+        self._reply(200, json.dumps(plan.as_json()).encode(), "application/json", head)
+        img, cfg = plan.image and plan.image.name, plan.config and plan.config.name
+        log(f"{self._who()}  PLAN image={img} config={cfg}")
 
     def _send_file(self, kind: str, sf: ServedFile, head: bool, shown: str) -> None:
         ip = self.client_address[0]

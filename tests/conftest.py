@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ztp.files import ServedFile
+from ztp.files import Plan, ServedFile
 from ztp.server import App, ZtpServer
 
 IMAGE_NAME = "cat9k_iosxe.17.09.04a.SPA.bin"
@@ -16,7 +16,7 @@ def served(tmp_path):
     image.write_bytes((b"0123456789abcdef" * 65536) * (IMAGE_SIZE // (16 * 65536)))
     config = tmp_path / "day0.cfg"
     config.write_text("hostname ztp-test\n")
-    app = App(ServedFile.from_path(image), ServedFile.from_path(config), "17.09.04a")
+    app = App(Plan(ServedFile.from_path(image), ServedFile.from_path(config), "17.09.04a"))
     server = ZtpServer(("127.0.0.1", 0), app)
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()

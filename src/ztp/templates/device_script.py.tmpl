@@ -6,20 +6,14 @@
 import json
 import re
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
 
 from cli import cli, configure
 
 # ---- filled in by the server ------------------------------------------------
 SERVER = $server
-IMAGE_NAME = $image_name
-IMAGE_URL = $image_url
-IMAGE_SIZE = $image_size
-IMAGE_MD5 = $image_md5
-CONFIG_NAME = $config_name
-CONFIG_URL = $config_url
-CONFIG_MD5 = $config_md5
-TARGET_VERSION = $target_version
 
 # ---- IOS XE commands: all in one place, UNVERIFIED on hardware ---------------
 CMD_SHOW_VERSION = "show version"
@@ -32,6 +26,7 @@ CMD_SAVE = "write memory"
 CFG_PROMPT_QUIET = "file prompt quiet"
 CFG_PROMPT_NORMAL = "no file prompt quiet"
 
+PLAN_TIMEOUT = 10  # seconds
 EVENT_TIMEOUT = 3  # seconds; reporting is best effort
 FAILURE_RE = re.compile(r"%?error|fail|timed out|no such file|unable|cannot", re.I)
 
@@ -58,6 +53,20 @@ def report(stage, message="", **extra):
         urllib.request.urlopen(req, timeout=EVENT_TIMEOUT).close()
     except Exception:
         pass
+
+
+def fetch_plan():
+    """Ask the server which image/config this serial gets (fake this in tests)."""
+    url = SERVER + "/plan?serial=" + urllib.parse.quote(SERIAL)
+    try:
+        with urllib.request.urlopen(url, timeout=PLAN_TIMEOUT) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        raise Abort("no plan for serial {}: HTTP {}".format(SERIAL, e.code))
+
+
+def file_url(kind, name):
+    return "{}/{}/{}".format(SERVER, kind, urllib.parse.quote(name))
 
 
 # ---- logic -------------------------------------------------------------------
@@ -90,33 +99,42 @@ def copy_to_flash(url, name, md5, stage):
         raise Abort("MD5 verification of {} failed: {}".format(name, out.strip()[-300:]))
 
 
-def image_step(show_version):
+def image_step(show_version, plan):
+    img = plan["image"]
+    if not img:
+        report("image_skip", "no image assigned")
+        return False
     current = running_version(show_version)
-    if current and normalize(current) == normalize(TARGET_VERSION):
+    if current and normalize(current) == normalize(plan["version"]):
         report("image_skip", "already on " + current)
         return False
     free = free_flash_bytes(run(CMD_DIR_FLASH))
     if free is None:
         print("ztp: warning: cannot read free flash space, continuing")
-    elif free < IMAGE_SIZE:
-        raise Abort("insufficient flash: {} bytes free, image needs {}".format(free, IMAGE_SIZE))
-    copy_to_flash(IMAGE_URL, IMAGE_NAME, IMAGE_MD5, "image_downloading")
-    report("image_verified", IMAGE_NAME)
-    report("image_installing", "installing {} (current {}); device will reload".format(IMAGE_NAME, current))
-    out = run(CMD_INSTALL.format(name=IMAGE_NAME))  # at most once per run
+    elif free < img["size"]:
+        raise Abort("insufficient flash: {} bytes free, image needs {}".format(free, img["size"]))
+    copy_to_flash(file_url("image", img["name"]), img["name"], img["md5"], "image_downloading")
+    report("image_verified", img["name"])
+    report("image_installing", "installing {} (current {}); device will reload".format(img["name"], current))
+    out = run(CMD_INSTALL.format(name=img["name"]))  # at most once per run
     if failed(out):
         raise Abort("install failed: " + out.strip()[-300:])
     return True
 
 
-def config_step():
-    copy_to_flash(CONFIG_URL, CONFIG_NAME, CONFIG_MD5, "config_downloading")
-    out = run(CMD_APPLY_CONFIG.format(name=CONFIG_NAME))
+def config_step(plan):
+    cfg = plan["config"]
+    if not cfg:
+        configure(CFG_PROMPT_NORMAL)
+        report("config_skip", "no config assigned")
+        return
+    copy_to_flash(file_url("config", cfg["name"]), cfg["name"], cfg["md5"], "config_downloading")
+    out = run(CMD_APPLY_CONFIG.format(name=cfg["name"]))
     if failed(out):
         raise Abort("applying config failed: " + out.strip()[-300:])
     configure(CFG_PROMPT_NORMAL)
     run(CMD_SAVE)
-    report("config_applied", CONFIG_NAME)
+    report("config_applied", cfg["name"])
 
 
 def main():
@@ -129,10 +147,11 @@ def main():
         model = model.group(1) if model else "?"
         version = running_version(show_version) or "?"
         report("started", "model={} version={}".format(model, version), model=model, version=version)
+        plan = fetch_plan()
         configure(CFG_PROMPT_QUIET)  # no interactive confirmations from copy/install
-        if image_step(show_version):
+        if image_step(show_version, plan):
             return 0  # device reloads; ZTP runs this script again afterwards
-        config_step()
+        config_step(plan)
         report("complete", "provisioning finished")
         return 0
     except Exception as e:  # never reload on a failed or unverified step

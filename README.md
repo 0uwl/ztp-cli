@@ -14,8 +14,10 @@ Download `ztp.pyz` from the GitHub Releases page (or run `scripts/build.sh`), co
 
 | Option | Meaning |
 |---|---|
-| `--image PATH` | software image to serve (default: `$ZTP_IMAGE`; one of the two is required) |
-| `--config PATH` | plain IOS CLI config to serve (default: `$ZTP_CONFIG`; one of the two is required) |
+| `--image PATH` | software image to serve (default: `$ZTP_IMAGE`; one of the two is required unless `--devices` is used) |
+| `--config PATH` | plain IOS CLI config to serve (default: `$ZTP_CONFIG`; one of the two is required unless `--devices` is used) |
+| `--devices CSV` | per-device files, one line per device: `serial,image[,config]`. `#` comments and blank lines are ignored, relative paths are relative to the CSV, serials are case-insensitive. A line without a config skips the config step for that device. With this option `--image`/`--config` become optional defaults for serials not in the CSV |
+| `--exclusive` | with `--devices`: serials not in the CSV are refused (404 on `/plan`, the script reports `failed`) instead of getting the defaults |
 | `--bind ADDR` | default `0.0.0.0` |
 | `--port N` | default `8080` |
 | `--version-override STR` | target version; default is parsed from the image filename (`17.09.04a` from `cat9k_iosxe.17.09.04a.SPA.bin`). Startup fails if it cannot be parsed and no override is given, so a reload loop is impossible |
@@ -31,7 +33,7 @@ File names may only contain letters, digits and `. _ + -`. It runs until Ctrl-C 
 3. Script reports `started`. If the running version differs from the target: checks free flash, `GET /image/<name>`, `verify /md5`, `install add ... activate commit`. The device reloads.
 4. After the reload ZTP runs again. The version now matches, so the script skips the image and does `GET /config/<name>`, verifies MD5, copies it to `running-config`, `write memory`, reports `complete`.
 
-Endpoints (exact paths only, nothing else is served): `GET /ztp.py`, `GET /image/<image-name>`, `GET /config/<config-name>`, `POST /event`.
+Endpoints (exact paths only, nothing else is served): `GET /ztp.py`, `GET /plan?serial=<serial>` (JSON: which image/config this serial gets; the script fetches it right after reporting `started`), `GET /image/<image-name>`, `GET /config/<config-name>`, `POST /event`.
 
 ## Running as a systemd service
 
@@ -105,7 +107,7 @@ Log lines are prefixed with the client IP until the device's script reports in (
 
 ### Event callbacks
 
-The script POSTs JSON progress events (`started`, `image_skip`, `image_downloading`, `image_verified`, `image_installing`, `config_downloading`, `config_applied`, `complete`, `failed`) to `/event` with a 3 s timeout; a failure to report never fails provisioning. **Unverified:** Guest Shell may have no usable network path to the server during ZTP, in which case no events arrive. No fallback is implemented.
+The script POSTs JSON progress events (`started`, `image_skip`, `image_downloading`, `image_verified`, `image_installing`, `config_downloading`, `config_applied`, `config_skip`, `complete`, `failed`) to `/event` with a 3 s timeout; a failure to report never fails provisioning. **Unverified:** Guest Shell may have no usable network path to the server during ZTP, in which case no events arrive. No fallback is implemented.
 
 ## Notes and deviations
 

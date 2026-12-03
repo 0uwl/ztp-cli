@@ -87,3 +87,31 @@ def test_banner_and_clean_shutdown(files, monkeypatch, capsys):
     assert run("--image", img, "--config", cfg, "--port", 0) == 0
     out = capsys.readouterr().out
     assert "hashing" in out and "md5" in out and "sha256" in out and "/ztp.py" in out and "all interfaces" in out
+
+
+def test_devices_csv(files, tmp_path, monkeypatch, capsys):
+    img, cfg = files
+    img2 = tmp_path / "cat9k_iosxe.17.12.01.SPA.bin"
+    img2.write_bytes(b"y")
+    csv = tmp_path / "devices.csv"
+    csv.write_text(f"# comment\nfoc1,{img},{cfg}\n\nFOC2,{img2.name}\n")  # 2nd path is relative to the CSV
+    seen = []
+    monkeypatch.setattr(ZtpServer, "serve_forever", lambda self: (seen.append(self.app), (_ for _ in ()).throw(KeyboardInterrupt))[1])
+    assert run("--devices", csv, "--exclusive", "--port", 0) == 0  # no --image/--config needed
+    app = seen[0]
+    assert set(app.devices) == {"FOC1", "FOC2"} and app.exclusive and app.default is None
+    assert app.devices["FOC2"].config is None and app.devices["FOC2"].version == "17.12.01"
+    assert "device FOC2" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("text", ["FOC1\n", "FOC1,a.bin,b,c\n", "bad serial,x.bin\n", "FOC1,x.bin\nfoc1,x.bin\n", "FOC1,missing.bin\n", ""])
+def test_devices_csv_errors(files, tmp_path, text):
+    csv = tmp_path / "d.csv"
+    csv.write_text(text)
+    assert run("--devices", csv, "--port", 0) == 1
+
+
+def test_exclusive_needs_devices(files):
+    img, cfg = files
+    with pytest.raises(SystemExit):
+        cli.main(["--image", str(img), "--config", str(cfg), "--exclusive"])
