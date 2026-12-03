@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import __version__
-from .files import Plan, ServedFile, is_safe_name, parse_version, read_devices
+from .files import MD5_RE, Plan, ServedFile, is_safe_name, parse_version, read_devices
 from .server import HOST_RE, App, ZtpServer, fmt_size, log
 
 
@@ -40,6 +40,7 @@ def local_ipv4s() -> List[str]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ztp", description="HTTP side of Zero Touch Provisioning for Cisco Catalyst (IOS XE).")
     p.add_argument("--image", default=os.environ.get("ZTP_IMAGE") or None, type=Path, metavar="PATH", help="software image to serve (default: $ZTP_IMAGE)")
+    p.add_argument("--md5", metavar="HEX", help="expected MD5 of --image from Cisco's download page; startup fails if the file differs (default: computed from the file, which cannot catch a corrupt download)")
     p.add_argument("--config", default=os.environ.get("ZTP_CONFIG") or None, type=Path, metavar="PATH", help="IOS CLI config to serve (default: $ZTP_CONFIG)")
     p.add_argument("--devices", type=Path, metavar="CSV", help="per-device files: lines of serial,image[,config] (relative paths are relative to the CSV). A missing config skips the config step")
     p.add_argument("--exclusive", action="store_true", help="with --devices: refuse serials that are not in the CSV (default: they get --image/--config)")
@@ -59,6 +60,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.devices and not (args.image or args.config):
         parser.error("--image or --config (or --devices) is required")
 
+    if args.md5 and not (args.image and MD5_RE.fullmatch(args.md5)):
+        parser.error("--md5 needs --image and must be 32 hex digits")
     rows = {}
     if args.devices:
         try:
@@ -67,7 +70,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _fail(str(e))
         if not rows:
             return _fail(f"{args.devices}: no devices listed")
-    paths = [p for p in (args.image, args.config) if p] + [p for r in rows.values() for p in r if p]
+    paths = [p for p in (args.image, args.config) if p] + [p for r in rows.values() for p in (r[0], r[2]) if p]
     for path in dict.fromkeys(paths):
         if not path.is_file():
             return _fail(f"{path}: not a file")
@@ -100,10 +103,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         for path in dict.fromkeys(paths):
             cache[path] = ServedFile.from_path(path)
+        expected = [(args.image, args.md5)] + [(i, m) for i, m, _ in rows.values()]
+        for path, md5 in expected:
+            if md5 and cache[path].md5 != md5.lower():
+                raise ValueError(f"{path}: MD5 is {cache[path].md5} but {md5.lower()} was supplied; the file is corrupt or the wrong one")
         default = None
         if args.image or args.config:
             default = Plan(args.image and cache[args.image], args.config and cache[args.config], args.image and versions[args.image])
-        devices = {s: Plan(cache[i], c and cache[c], versions[i]) for s, (i, c) in rows.items()}
+        devices = {s: Plan(cache[i], c and cache[c], versions[i]) for s, (i, _, c) in rows.items()}
         server.app = App(default, args.advertise, devices, args.exclusive)
     except (OSError, ValueError) as e:
         server.server_close()
@@ -111,6 +118,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     for label, f in [(k, cache[v]) for k, v in (("image", args.image), ("config", args.config)) if v]:
         print(f"{label}: {f.name}  {fmt_size(f.size)} ({f.size} bytes)\n  md5    {f.md5}\n  sha256 {f.sha256}")
+    if args.md5 or any(m for _, m, _ in rows.values()):
+        print("supplied MD5 checksums match the image files")
     if default and default.version:
         print(f"target version: {default.version}")
     for serial, plan in devices.items():

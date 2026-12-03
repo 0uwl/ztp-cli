@@ -94,7 +94,7 @@ def test_devices_csv(files, tmp_path, monkeypatch, capsys):
     img2 = tmp_path / "cat9k_iosxe.17.12.01.SPA.bin"
     img2.write_bytes(b"y")
     csv = tmp_path / "devices.csv"
-    csv.write_text(f"# comment\nfoc1,{img},{cfg}\n\nFOC2,{img2.name}\n")  # 2nd path is relative to the CSV
+    csv.write_text(f"# comment\nfoc1,{img},,{cfg}\n\nFOC2,{img2.name}\n")  # 2nd path is relative to the CSV
     seen = []
     monkeypatch.setattr(ZtpServer, "serve_forever", lambda self: (seen.append(self.app), (_ for _ in ()).throw(KeyboardInterrupt))[1])
     assert run("--devices", csv, "--exclusive", "--port", 0) == 0  # no --image/--config needed
@@ -127,3 +127,32 @@ def test_image_only_or_config_only(files, monkeypatch):
     assert seen[1].default.image is None and seen[1].default.version is None
     with pytest.raises(SystemExit):
         cli.main(["--port", "0"])
+
+
+def test_md5_flag(files, monkeypatch, capsys):
+    import hashlib
+    img, cfg = files
+    good = hashlib.md5(img.read_bytes()).hexdigest()
+    monkeypatch.setattr(ZtpServer, "serve_forever", lambda self: (_ for _ in ()).throw(KeyboardInterrupt))
+    assert run("--image", img, "--md5", good.upper(), "--port", 0) == 0
+    assert "checksums match" in capsys.readouterr().out
+    assert run("--image", img, "--md5", "0" * 32, "--port", 0) == 1
+    assert "corrupt" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        cli.main(["--image", str(img), "--md5", "xyz"])
+    with pytest.raises(SystemExit):
+        cli.main(["--config", str(cfg), "--md5", good])  # nothing to check it against
+
+
+def test_devices_csv_md5_column(files, tmp_path, monkeypatch):
+    import hashlib
+    img, cfg = files
+    good = hashlib.md5(img.read_bytes()).hexdigest()
+    monkeypatch.setattr(ZtpServer, "serve_forever", lambda self: (_ for _ in ()).throw(KeyboardInterrupt))
+    csv = tmp_path / "d.csv"
+    csv.write_text(f"FOC1,{img},{good},{cfg}\nFOC2,{img},{good}\n")
+    assert run("--devices", csv, "--port", 0) == 0
+    csv.write_text(f"FOC1,{img},{'0' * 32}\n")
+    assert run("--devices", csv, "--port", 0) == 1
+    csv.write_text(f"FOC1,{img},{cfg}\n")  # old column order: config where md5 now goes
+    assert run("--devices", csv, "--port", 0) == 1

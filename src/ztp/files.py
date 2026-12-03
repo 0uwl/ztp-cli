@@ -62,21 +62,27 @@ class Plan:
         return {"version": self.version, "image": f(self.image), "config": f(self.config)}
 
 
-def read_devices(path: Path) -> Dict[str, Tuple[Path, Optional[Path]]]:
-    """Parse `serial,image[,config]` rows. Blank lines and #comments are ignored;
-    relative paths are relative to the CSV's directory."""
-    rows: Dict[str, Tuple[Path, Optional[Path]]] = {}
+MD5_RE = re.compile(r"[0-9a-fA-F]{32}")
+
+
+def read_devices(path: Path) -> Dict[str, Tuple[Path, Optional[str], Optional[Path]]]:
+    """Parse `serial,image[,md5[,config]]` rows (md5 and config may be empty).
+    Blank lines and #comments are ignored; relative paths are relative to the CSV."""
+    rows: Dict[str, Tuple[Path, Optional[str], Optional[Path]]] = {}
     with open(path, newline="", encoding="utf-8-sig") as f:
         for n, row in enumerate(csv.reader(f), 1):
             row = [c.strip() for c in row]
             if not any(row) or row[0].startswith("#"):
                 continue
-            if not 2 <= len(row) <= 3 or not row[1]:
-                raise ValueError(f"{path}:{n}: expected serial,image[,config]")
+            if not 2 <= len(row) <= 4 or not row[1]:
+                raise ValueError(f"{path}:{n}: expected serial,image[,md5[,config]]")
             serial = row[0].upper()
             if not re.fullmatch(r"[A-Z0-9]{1,32}", serial):
                 raise ValueError(f"{path}:{n}: bad serial {row[0]!r}")
             if serial in rows:
                 raise ValueError(f"{path}:{n}: duplicate serial {serial}")
-            rows[serial] = (path.parent / row[1], path.parent / row[2] if len(row) > 2 and row[2] else None)
+            md5 = row[2].lower() if len(row) > 2 and row[2] else None
+            if md5 and not MD5_RE.fullmatch(md5):
+                raise ValueError(f"{path}:{n}: md5 must be 32 hex digits (columns are serial,image,md5,config)")
+            rows[serial] = (path.parent / row[1], md5, path.parent / row[3] if len(row) > 3 and row[3] else None)
     return rows
