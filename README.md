@@ -1,6 +1,6 @@
 # ztp: simple ZTP HTTP server for Cisco Catalyst (IOS XE)
 
-A single-file, dependency-free Python tool (`ztp.pyz`) that serves the HTTP side of Zero Touch Provisioning. A factory-default Catalyst gets an address and a script URL from DHCP (dnsmasq, which you run yourself), downloads the script from this tool, and the script upgrades the image (if needed) and applies a config. Every step is logged to stdout.
+A single-file, dependency-free Python tool (`ztp.pyz`) that serves the HTTP side of Zero Touch Provisioning. A factory-default Catalyst gets an address and a script URL from DHCP (dnsmasq or Technitium, which you run yourself), downloads the script from this tool, and the script upgrades the image (if needed) and applies a config. Every step is logged to stdout.
 
 > **Status: not tested on hardware.** The IOS XE commands were written from general knowledge and could not be checked against Cisco documentation or a device. See [Notes and deviations](#notes-and-deviations) and the [hardware checklist](#hardware-validation-checklist).
 
@@ -31,10 +31,10 @@ File names may only contain letters, digits and `. _ + -`. It runs until Ctrl-C 
 
 1. Device boots with no startup-config, enters ZTP, DHCP gives it an address and option 67 = `http://<laptop-ip>:8080/ztp.py`.
 2. `GET /ztp.py`: the rendered script is served.
-3. Script reports `started`. If the running version differs from the target: checks free flash, `GET /image/<name>`, `verify /md5`, `install add ... activate commit`. The device reloads.
-4. After the reload ZTP runs again. The version now matches, so the script skips the image and does `GET /config/<name>`, verifies MD5, copies it to `running-config`, `write memory`, reports `complete`.
+3. Script reports `started`. If the running version differs from the target: removes inactive packages (`install remove inactive`), skips the download if the image is already on flash with the right MD5, otherwise checks free flash, `GET /image/<name>`, `verify /md5`. An EEM applet then runs `write memory`, `install add`, `write erase`, `install activate`. The device reloads.
+4. After the reload ZTP runs again. The version now matches, so the script runs `install commit`, removes the old packages, and does `GET /config/<name>`, verifies MD5, `configure replace flash:<name> force`, `write memory`, reports `complete`.
 
-Endpoints (exact paths only, nothing else is served): `GET /ztp.py`, `GET /plan?serial=<serial>` (JSON: which image/config this serial gets; the script fetches it right after reporting `started`), `GET /image/<image-name>`, `GET /config/<config-name>`, `POST /event`.
+Endpoints (exact paths only, nothing else is served): `GET /ztp.py`, `GET /plan/<serial>` (JSON: which image/config this serial gets; the script fetches it right after reporting `started`), `GET /image/<image-name>`, `GET /config/<config-name>`, `POST` or `PUT /event`, `POST` or `PUT /log/<serial>` (the script's own log, printed as `DEVLOG` lines).
 
 ## Running as a systemd service
 
@@ -50,9 +50,11 @@ journalctl -u ztp -f
 
 To serve a different image or config, edit the unit (`sudo systemctl edit --full ztp`) and `sudo systemctl restart ztp`. Files must stay world-readable because the unit runs as a dynamic user.
 
-## dnsmasq setup (you do this)
+## DHCP setup
 
-The tool does not generate or check dnsmasq config. Example that gives Cisco devices their own range, selected by option 60 (Vendor Class Identifier):
+### dnsmasq
+
+The following is an example that gives Cisco devices their own range, selected by option 60 (Vendor Class Identifier):
 
 ```
 interface=<lan-interface>
@@ -69,7 +71,13 @@ dhcp-ignore=tag:!cisco
 * `dhcp-boot` is **not** a substitute: it sets the header boot-file field, not option 67.
 * TFTP is not needed for this HTTP flow (optional).
 * `dhcp-ignore=tag:!cisco` makes dnsmasq ignore non-Cisco clients on this LAN. Remove it if the same LAN also needs ordinary DHCP.
-* Firewall: allow the HTTP port from the LAN, e.g. `sudo ufw allow in on <lan-interface> to any port 8080 proto tcp`, plus UDP 67 for DHCP.
+* Firewall: allow the HTTP port from the LAN, e.g. `sudo ufw allow in on <lan-interface> to any port 8080 proto tcp`, the same port over UDP for device syslog (`... port 8080 proto udp`), plus UDP 67 for DHCP.
+
+## Technitium DNS Server
+
+Tested with a Catalyst: in the DHCP scope, set **Boot File Name** to the full script URL, e.g. `http://192.168.50.1:8080/ztp.py`. The device picks it up and fetches the script.
+
+Unlike dnsmasq, Technitium scopes **cannot be filtered on the Vendor Class Identifier** (option 60). Every client in the scope gets the boot file setting, so use a scope (or VLAN) that only the switches being provisioned are on.
 
 ## Resetting a device to factory state
 
@@ -111,18 +119,29 @@ Log lines are prefixed with the device's serial number. Only the first lines, be
 | Image complete, then ZTP fetches `/ztp.py` again but no `/config/...` | post-install reload happened; if the image keeps being fetched the target version doesn't match what the image installs: use `--version-override` |
 | No `EVENT` lines | expected possibly: callbacks are best-effort (see below). The file fetches are the primary signal |
 
+### Device syslog
+
+The script points the switch's syslog at ztp-cli (`logging host <server> transport udp port <http-port>`, `logging trap informational`). The server listens on UDP on the same port number as HTTP, so no root is needed, and prints each message as `<serial>  SYSLOG ...`. This is the live view of what IOS itself is doing, including while the install applet runs. Each applet step logs a `ZTP: <step>: <command output>` line, so you can see how far the upgrade got:
+
+```
+journalctl -u ztp | grep 'SYSLOG.*ZTP:'
+```
+
+If the UDP port can't be bound, the server warns and carries on without syslog. The final `configure replace` removes the logging config, like everything else ZTP added.
+
 ### Event callbacks
 
-The script POSTs JSON progress events (`started`, `image_skip`, `image_downloading`, `image_verified`, `image_installing`, `config_downloading`, `config_applied`, `config_skip`, `complete`, `failed`) to `/event` with a 3 s timeout; a failure to report never fails provisioning. **Unverified:** Guest Shell may have no usable network path to the server during ZTP, in which case no events arrive. No fallback is implemented.
+The script sends JSON progress events (`started`, `image_skip`, `image_downloading`, `image_verified`, `image_installing`, `config_downloading`, `config_applying`, `config_applied`, `config_skip`, `complete`, `failed`) to `/event`. A failure to report never fails provisioning. Guest Shell has no network path to the server, so the script never opens a connection itself. It writes JSON to `/bootflash/guest-share/` and runs IOS `copy flash:guest-share/event.json http://<server>/event` (an upload, hence `PUT` is accepted). The plan is fetched the same way in reverse: `copy http://<server>/plan/<serial> flash:guest-share/plan.json`. The serial is in the path because `?` triggers CLI help in IOS. The script also uploads its own log (every command and its output) to `/log/<serial>` before the install, before the config replace (which can remove Vlan1's address), and at the end; the server prints each line as `<serial>  DEVLOG ...`. **Unverified on hardware:** the upload method IOS uses and whether it sends `Content-Length` (the server requires it).
 
 ## Notes and deviations
 
 Nothing here could be checked against Cisco documentation or hardware. Verify before relying on it. All command strings are constants at the top of `src/ztp/templates/device_script.py.tmpl`.
 
-* `install add file flash:<img> activate commit prompt-level none`: the `prompt-level none` suffix is from memory.
-* `file prompt quiet` is configured at the start of the script to suppress copy confirmations, and removed (`no file prompt quiet`) just before `write memory`.
+* Install and cleanup run as EEM applets (`ztp-upgrade`, `ztp-cleanup`), taken from an earlier ZTP script that was tested on hardware, because `write erase` and `install remove inactive` prompt and `cli()` can't answer prompts. IOS XE won't install with an unsaved config, and a saved config stops ZTP from running after the reload, hence `write memory` → `install add` → `write erase` → `install activate`. New and unverified: `sync yes` on the cleanup applet, so the script waits for it before checking free flash.
+* The install is not committed in the run that starts it. The run after the reload runs `install commit` (unchecked; it errors harmlessly when nothing is pending), so an image that never boots far enough to run ZTP rolls back. If the device hasn't reloaded 1800 s after starting the install, the script runs `show event manager history events`, `show install summary` and `show logging | include ZTP|EEM|HA_EM|INSTALL`, uploads that with its log, and reports `failed`. (The applet's `maxrun` was 900 s in the older script; it is 1800 s here because `install add` of a large image alone can take minutes.)
+* `file prompt quiet` is configured at the start of the script to suppress copy confirmations. The config replace removes it; with no config assigned the script removes it itself.
 * `verify /md5 flash:<file> <md5>` is expected to print `Verified`; any output containing `error`, `fail`, `timed out` etc. is treated as failure.
-* Config is applied with `copy flash:<cfg> running-config` (merge). It is MD5-verified after download.
+* Config is applied with `configure replace flash:<cfg> force`, deliberately not a merge, so nothing from ZTP stays (the Vlan1 DHCP it sets up, the EEM applets). It is MD5-verified after download. The replace output is not checked, as in the tested older script, because it echoes config lines that can look like errors.
 * Free-space check compares free flash against the image size only; `install` may need more. If the `dir flash:` output can't be parsed the script warns and continues.
 * The running version is read from `Cisco IOS XE Software, Version X` in `show version`. Versions are compared after stripping leading zeros (`17.09.04a` == `17.9.4a`).
 * The script runs `main()` at import time unless `_ZTP_NO_AUTORUN` is defined (tests do this). How Guest Shell invokes the script is unverified.
@@ -135,8 +154,9 @@ None of this has been tested yet.
 
 - [ ] Device in factory state requests DHCP and receives an address from the Cisco range and option 67.
 - [ ] Device fetches `/ztp.py`; the log shows the request.
+- [ ] Events, `DEVLOG` and `SYSLOG` lines arrive (the guest-share `copy` transport works; check the upload method and `Content-Length`).
 - [ ] Image downloads, MD5 verifies, install and reload happen.
-- [ ] After the reload ZTP runs again, sees the target version, skips the image step.
+- [ ] After the reload ZTP runs again (startup config was erased), sees the target version, commits the install, skips the image step.
 - [ ] Config is fetched and applied, and survives a reload (`write memory` worked).
 - [ ] Non-Cisco DHCP clients on the same LAN do **not** get a lease from the Cisco range.
 

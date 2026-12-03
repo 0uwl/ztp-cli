@@ -141,6 +141,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         print(f"listening on {args.bind}:{port}")
         print(f"point DHCP option 67 at: http://{args.bind}:{port}/ztp.py")
+    if server.syslog:
+        print(f"device syslog: UDP {args.bind}:{port} (the script points the switch at it)")
     print("Ctrl-C to stop.", flush=True)
 
     try:

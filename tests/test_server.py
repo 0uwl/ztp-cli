@@ -6,6 +6,8 @@ import sys
 import threading
 import time
 import types
+import urllib.error
+import urllib.request
 
 import pytest
 from conftest import IMAGE_NAME
@@ -114,6 +116,13 @@ def test_event_ok(served, capsys):
     assert "FCW1234ABCD  EVENT stage=config_applied" in out
 
 
+def test_event_put(served, capsys):
+    """IOS `copy flash:x http://...` uploads with PUT."""
+    r, _ = req(served, "PUT", "/event", json.dumps({"serial": "FCW1", "stage": "started"}))
+    assert r.status == 200
+    wait_for(capsys, "EVENT stage=started")
+
+
 def test_device_registered_and_serial_in_logs(served, capsys):
     body = json.dumps({"serial": "FCW1", "stage": "started", "model": "C9300", "version": "17.9.4a"})
     req(served, "POST", "/event", body)
@@ -137,12 +146,13 @@ def test_post_other_path_404(served):
 
 
 def test_plan_default_and_bad_serial(served):
-    r, body = req(served, "GET", "/plan?serial=ABC123")
+    r, body = req(served, "GET", "/plan/ABC123")
     plan = json.loads(body)
     assert r.status == 200 and plan["version"] == "17.09.04a"
     assert plan["image"]["name"] == IMAGE_NAME and plan["config"]["md5"] == served.app.default.config.md5
-    for q in ("", "?serial=", "?serial=a%20b", "?serial=" + "A" * 33):
+    for q in ("/", "/a%20b", "/" + "A" * 33, "/a/b"):
         assert req(served, "GET", "/plan" + q)[0].status == 400
+    assert req(served, "GET", "/plan?serial=ABC123")[0].status == 404
 
 
 def test_plan_per_device_and_exclusive(served, tmp_path, capsys):
@@ -150,12 +160,12 @@ def test_plan_per_device_and_exclusive(served, tmp_path, capsys):
     other.write_bytes(b"o" * 10)
     served.app.devices = {"FOC1": Plan(ServedFile.from_path(other), None, "17.12.01")}
     served.app.__post_init__()  # rebuild routes
-    plan = json.loads(req(served, "GET", "/plan?serial=foc1")[1])  # case-insensitive
+    plan = json.loads(req(served, "GET", "/plan/foc1")[1])  # case-insensitive
     assert plan["image"]["name"] == other.name and plan["config"] is None
     assert req(served, "GET", f"/image/{other.name}")[1] == other.read_bytes()
-    assert json.loads(req(served, "GET", "/plan?serial=FOC2")[1])["image"]["name"] == IMAGE_NAME
+    assert json.loads(req(served, "GET", "/plan/FOC2")[1])["image"]["name"] == IMAGE_NAME
     served.app.exclusive = True
-    assert req(served, "GET", "/plan?serial=FOC2")[0].status == 404
+    assert req(served, "GET", "/plan/FOC2")[0].status == 404
     wait_for(capsys, "serial not in device list")
 
 
@@ -168,17 +178,69 @@ def test_same_name_different_files_rejected(tmp_path):
         App(Plan(ServedFile.from_path(a), None, "1"), devices={"S": Plan(ServedFile.from_path(b), None, "1")})
 
 
-def test_device_script_fetch_plan_roundtrip(served):
-    """The real on-device fetch_plan() against the real server."""
+def test_device_script_fetch_plan_roundtrip(served, tmp_path):
+    """The real on-device fetch_plan() against the real server, with IOS `copy` faked by urllib."""
     _, body = req(served, "GET", "/ztp.py", headers={"Host": f"127.0.0.1:{served.port}"})
+
+    def cli(cmd):  # copy http://... flash:guest-share/<name>
+        _, url, dest = cmd.split()
+        try:
+            data = urllib.request.urlopen(url, timeout=5).read()
+        except urllib.error.HTTPError as e:
+            return f"%Error opening {url} (HTTP {e.code})"
+        (tmp_path / dest.split("/")[-1]).write_bytes(data)
+        return "[OK]"
+
     ns = {"_ZTP_NO_AUTORUN": True}
-    sys.modules["cli"] = types.SimpleNamespace(cli=None, configure=None)
+    sys.modules["cli"] = types.SimpleNamespace(cli=cli, configure=None)
     try:
         exec(compile(body, "ztp.py", "exec"), ns)
     finally:
         del sys.modules["cli"]
+    ns["SHARE"] = str(tmp_path) + "/"
     ns["SERIAL"] = "FOC9"
     assert ns["fetch_plan"]()["image"]["name"] == IMAGE_NAME
     served.app.exclusive = True
     with pytest.raises(ns["Abort"], match="no plan for serial FOC9"):
         ns["fetch_plan"]()
+
+
+def test_log_upload_printed_with_serial(served, capsys):
+    r, _ = req(served, "PUT", "/log/FCW1", "12:00:01 ztp: > show version\n\nline two\x1b\n")
+    assert r.status == 200
+    out = wait_for(capsys, "line two")
+    assert "FCW1  DEVLOG 12:00:01 ztp: > show version" in out and "FCW1  DEVLOG line two?" in out
+    assert req(served, "PUT", "/log/bad%20serial", "x")[0].status == 404
+    assert req(served, "PUT", "/log/FCW1", "")[0].status == 400
+
+
+def test_upload_waits_for_100_continue(served, capsys):
+    """A client that sends the body only after `100 Continue` (as IOS copy seems to)."""
+    body = json.dumps({"serial": "FCW1", "stage": "started"}).encode()
+    s = socket.create_connection(("127.0.0.1", served.port), timeout=5)
+    s.sendall(b"PUT /event HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\nExpect: 100-continue\r\n\r\n" % len(body))
+    assert s.recv(1024).startswith(b"HTTP/1.1 100 Continue")
+    s.sendall(body)
+    assert b" 200 " in s.recv(1024)
+    s.close()
+    wait_for(capsys, "EVENT stage=started")
+
+
+def test_truncated_upload_logged(served, capsys):
+    s = socket.create_connection(("127.0.0.1", served.port), timeout=5)
+    s.sendall(b"PUT /event HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 50\r\n\r\n{")
+    s.shutdown(socket.SHUT_WR)
+    s.recv(1024)
+    s.close()
+    out = wait_for(capsys, "got 1 of 50 bytes")
+    assert "type=text/plain length=50" in out
+
+
+def test_device_syslog_printed(served, capsys):
+    req(served, "POST", "/event", json.dumps({"serial": "FCW1", "stage": "started"}))
+    wait_for(capsys, "EVENT")
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.sendto(b"<189>42: *Dec  3 15:00:00: %HA_EM-6-LOG: ztp-upgrade: ZTP: install add: SUCCESS\n", ("127.0.0.1", served.port))
+    s.close()
+    out = wait_for(capsys, "SYSLOG")
+    assert "FCW1  SYSLOG 42: *Dec  3 15:00:00: %HA_EM-6-LOG: ztp-upgrade: ZTP: install add: SUCCESS" in out

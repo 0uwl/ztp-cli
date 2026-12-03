@@ -1,36 +1,83 @@
 #!/usr/bin/env python3
 # ZTP script for Cisco Catalyst (IOS XE), served by ztp-cli. Runs in Guest Shell.
 # Python 3 + stdlib + Cisco's on-box `cli` module only. Idempotent: it runs again
-# after the image install reload and skips the image step once the version matches.
-# NOTE: no dollar signs in this file except template placeholders (string.Template).
+# after the image install reload, commits the install and skips the image step.
+# NOTE: string.Template: a dollar sign is a placeholder; write two for a literal one (EEM variables).
 import json
+import os
 import re
 import sys
-import urllib.error
+import time
 import urllib.parse
-import urllib.request
 
 from cli import cli, configure
 
 # ---- filled in by the server ------------------------------------------------
 SERVER = $server
 
-# ---- IOS XE commands: all in one place, UNVERIFIED on hardware ---------------
+# ---- IOS XE commands: all in one place ----------------------------------------
 CMD_SHOW_VERSION = "show version"
 CMD_DIR_FLASH = "dir flash:"
 CMD_COPY = "copy {url} flash:{name}"
 CMD_VERIFY = "verify /md5 flash:{name} {md5}"
-CMD_INSTALL = "install add file flash:{name} activate commit prompt-level none"
-CMD_APPLY_CONFIG = "copy flash:{name} running-config"
+CMD_INSTALL_COMMIT = "install commit"
+CMD_RUN_APPLET = "event manager run {name}"
+# Replace, not merge: leaves no trace of ZTP (Vlan1 DHCP, the EEM applets below).
+CMD_APPLY_CONFIG = "configure replace flash:{name} force"
 CMD_SAVE = "write memory"
 CFG_PROMPT_QUIET = "file prompt quiet"
 CFG_PROMPT_NORMAL = "no file prompt quiet"
+# Guest Shell has no route to the server, so data goes through a shared dir + IOS copy.
+SHARE = "/bootflash/guest-share/"  # Guest Shell side
+SHARE_IOS = "flash:guest-share/"  # IOS side, same dir
+CMD_PUT = "copy " + SHARE_IOS + "{name} {url}"
+CMD_GET = "copy {url} " + SHARE_IOS + "{name}"
+# Live device syslog to ztp-cli (UDP, same port number as HTTP). The config replace removes it.
+CFG_SYSLOG = ["logging host {host} transport udp port {port}", "logging trap informational"]
+# Dumped into the script log when the upgrade does not end in a reload.
+CMD_DIAG = [
+    "show event manager history events",
+    "show install summary",
+    "show logging | include ZTP|EEM|HA_EM|INSTALL",
+]
 
-PLAN_TIMEOUT = 10  # seconds
-EVENT_TIMEOUT = 3  # seconds; reporting is best effort
+# EEM applets: they run on the IOS side, so they can answer prompts that cli() cannot.
+# From the earlier, hardware-tested ZTP script. `sync yes` is new and unverified.
+# Each step logs a "ZTP:" syslog line (with the command output) so the server shows how far it got.
+APPLET_CLEANUP = [  # free flash: remove packages/images no install uses
+    "event manager applet ztp-cleanup",
+    "event none sync yes maxrun 60",
+    'action 1.0 cli command "enable"',
+    'action 1.1 cli command "install remove inactive" pattern "y/n"',
+    'action 1.2 cli command "y"',
+    'action 1.3 syslog msg "ZTP: cleanup: $$_cli_result"',
+]
+# IOS XE refuses to install with an unsaved config, but a saved config stops ZTP from
+# running after the reload. So: save, add, erase the startup config, then activate.
+# Not committed here: the next run commits, so an image that never boots that far rolls back.
+APPLET_UPGRADE = [
+    "event manager applet ztp-upgrade",
+    "event none maxrun 1800",  # was 900; install add of a large image alone can take minutes
+    'action 0.1 syslog msg "ZTP: upgrade applet started"',
+    'action 1.0 cli command "enable"',
+    'action 1.1 cli command "write memory"',
+    'action 1.2 syslog msg "ZTP: write memory: $$_cli_result"',
+    'action 2.0 cli command "install add file flash:{name}"',
+    'action 2.1 syslog msg "ZTP: install add: $$_cli_result"',
+    'action 3.0 cli command "write erase" pattern "confirm"',
+    'action 3.1 cli command "y"',
+    'action 3.2 syslog msg "ZTP: write erase: $$_cli_result"',
+    'action 4.0 syslog msg "ZTP: install activate, the device should reload"',
+    'action 4.1 cli command "install activate prompt-level none"',
+    'action 4.2 syslog msg "ZTP: install activate returned without reload: $$_cli_result"',
+]
+UPGRADE_WAIT = 1800  # seconds to wait for the reload before calling the upgrade failed
+
 FAILURE_RE = re.compile(r"%?error|fail|timed out|no such file|unable|cannot", re.I)
 
 SERIAL = "unknown"
+LOG = []  # every line this run printed; uploaded to the server in pieces
+LOG_SENT = 0  # lines of LOG already uploaded
 
 
 class Abort(Exception):
@@ -38,31 +85,81 @@ class Abort(Exception):
 
 
 # ---- device interaction (fake these in tests) -------------------------------
+def say(line):
+    print(line)
+    LOG.append(time.strftime("%H:%M:%S ") + line)
+
+
 def run(cmd):
-    print("ztp: > " + cmd)
+    say("ztp: > " + cmd)
     out = cli(cmd)
-    return out if isinstance(out, str) else str(out)
+    out = out if isinstance(out, str) else str(out)
+    LOG.extend(out.splitlines())
+    return out
+
+
+def send_file(path, name, text):
+    """HTTP upload via the switch: write to guest-share, IOS copies it to the server."""
+    with open(SHARE + name, "w") as f:
+        f.write(text)
+    out = run(CMD_PUT.format(name=name, url=SERVER + path))
+    if failed(out):
+        raise Abort("upload to {} failed: {}".format(path, out.strip()[-300:]))
+
+
+def request_json(path):
+    """HTTP GET via the switch: IOS copies the URL into guest-share, we read it."""
+    dest = SHARE + "plan.json"
+    if os.path.exists(dest):
+        os.remove(dest)  # never read a stale file
+    out = run(CMD_GET.format(url=SERVER + path, name="plan.json"))
+    if failed(out) or not os.path.exists(dest):
+        raise Abort("GET {} failed: {}".format(path, out.strip()[-300:]))
+    with open(dest) as f:
+        return json.load(f)
 
 
 def report(stage, message="", **extra):
     """Best-effort progress event. Must never raise."""
-    print("ztp: [{}] {}".format(stage, message))
+    say("ztp: [{}] {}".format(stage, message))
     try:
-        body = json.dumps(dict(extra, serial=SERIAL, stage=stage, message=message)).encode()
-        req = urllib.request.Request(SERVER + "/event", data=body, headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=EVENT_TIMEOUT).close()
+        send_file("/event", "event.json", json.dumps(dict(extra, serial=SERIAL, stage=stage, message=message)))
+    except Exception:
+        pass
+
+
+def send_log():
+    """Best-effort upload of the log lines not sent yet. Must never raise."""
+    global LOG_SENT
+    n = len(LOG)
+    try:
+        send_file("/log/" + urllib.parse.quote(SERIAL), "ztp.log", "\n".join(LOG[LOG_SENT:n]) + "\n")
+        LOG_SENT = n
     except Exception:
         pass
 
 
 def fetch_plan():
-    """Ask the server which image/config this serial gets (fake this in tests)."""
-    url = SERVER + "/plan?serial=" + urllib.parse.quote(SERIAL)
+    """Ask the server which image/config this serial gets."""
     try:
-        with urllib.request.urlopen(url, timeout=PLAN_TIMEOUT) as r:
-            return json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        raise Abort("no plan for serial {}: HTTP {}".format(SERIAL, e.code))
+        return request_json("/plan/" + urllib.parse.quote(SERIAL))
+    except (Abort, ValueError) as e:
+        raise Abort("no plan for serial {}: {}".format(SERIAL, e))
+
+
+def run_applet(lines, **fmt):
+    configure([line.format(**fmt) for line in lines])
+    return run(CMD_RUN_APPLET.format(name=lines[0].split()[-1]))
+
+
+def enable_syslog():
+    """Best effort: send the device's syslog to the ztp-cli host."""
+    u = urllib.parse.urlsplit(SERVER)
+    try:
+        # ponytail: IPv4/hostname only; an IPv6 server needs `logging host ipv6 ...`
+        configure([line.format(host=u.hostname, port=u.port or 80) for line in CFG_SYSLOG])
+    except Exception as e:
+        say("ztp: warning: could not configure syslog: {}".format(e))
 
 
 def file_url(kind, name):
@@ -89,37 +186,56 @@ def failed(output):
     return FAILURE_RE.search(output) is not None
 
 
-def copy_to_flash(url, name, md5, stage):
+def md5_ok(name, md5):
+    out = run(CMD_VERIFY.format(name=name, md5=md5))
+    return "verified" in out.lower() and not failed(out)
+
+
+def copy_to_flash(url, name, md5, stage, size=None):
+    """Download unless a file with this MD5 is already on flash (e.g. from a failed earlier run)."""
+    if md5_ok(name, md5):
+        report(stage, name + " already on flash")
+        return
+    if size is not None:
+        free = free_flash_bytes(run(CMD_DIR_FLASH))
+        if free is None:
+            say("ztp: warning: cannot read free flash space, continuing")
+        elif free < size:
+            raise Abort("insufficient flash: {} bytes free, {} needs {}".format(free, name, size))
     report(stage, "copying " + name)
     out = run(CMD_COPY.format(url=url, name=name))
     if failed(out):
         raise Abort("copy of {} failed: {}".format(name, out.strip()[-300:]))
-    out = run(CMD_VERIFY.format(name=name, md5=md5))
-    if "verified" not in out.lower() or failed(out):
-        raise Abort("MD5 verification of {} failed: {}".format(name, out.strip()[-300:]))
+    if not md5_ok(name, md5):
+        raise Abort("MD5 verification of {} failed".format(name))
 
 
 def image_step(show_version, plan):
+    """Returns if no upgrade is needed; otherwise the device reloads, or this raises."""
     img = plan["image"]
     if not img:
         report("image_skip", "no image assigned")
-        return False
+        return
     current = running_version(show_version)
     if current and normalize(current) == normalize(plan["version"]):
+        # ponytail: unchecked, it errors harmlessly when nothing is pending (the old script did the same)
+        run(CMD_INSTALL_COMMIT)
+        run_applet(APPLET_CLEANUP)
         report("image_skip", "already on " + current)
-        return False
-    free = free_flash_bytes(run(CMD_DIR_FLASH))
-    if free is None:
-        print("ztp: warning: cannot read free flash space, continuing")
-    elif free < img["size"]:
-        raise Abort("insufficient flash: {} bytes free, image needs {}".format(free, img["size"]))
-    copy_to_flash(file_url("image", img["name"]), img["name"], img["md5"], "image_downloading")
+        return
+    run_applet(APPLET_CLEANUP)
+    copy_to_flash(file_url("image", img["name"]), img["name"], img["md5"], "image_downloading", img["size"])
     report("image_verified", img["name"])
     report("image_installing", "installing {} (current {}); device will reload".format(img["name"], current))
-    out = run(CMD_INSTALL.format(name=img["name"]))  # at most once per run
-    if failed(out):
-        raise Abort("install failed: " + out.strip()[-300:])
-    return True
+    send_log()
+    run_applet(APPLET_UPGRADE, name=img["name"])  # at most once per run
+    time.sleep(UPGRADE_WAIT)  # the reload kills this script; ZTP runs it again afterwards
+    for cmd in CMD_DIAG:  # output lands in LOG, uploaded by main()'s failure path
+        try:
+            run(cmd)
+        except Exception as e:
+            say("ztp: {} failed: {}".format(cmd, e))
+    raise Abort("device did not reload within {} s of starting the install".format(UPGRADE_WAIT))
 
 
 def config_step(plan):
@@ -129,10 +245,10 @@ def config_step(plan):
         report("config_skip", "no config assigned")
         return
     copy_to_flash(file_url("config", cfg["name"]), cfg["name"], cfg["md5"], "config_downloading")
-    out = run(CMD_APPLY_CONFIG.format(name=cfg["name"]))
-    if failed(out):
-        raise Abort("applying config failed: " + out.strip()[-300:])
-    configure(CFG_PROMPT_NORMAL)
+    report("config_applying", cfg["name"])
+    send_log()  # the replace can remove Vlan1's address; nothing after it may reach the server
+    # ponytail: output unchecked, as in the tested old script; it echoes config lines that can trip FAILURE_RE
+    run(CMD_APPLY_CONFIG.format(name=cfg["name"]))
     run(CMD_SAVE)
     report("config_applied", cfg["name"])
 
@@ -146,17 +262,19 @@ def main():
         model = re.search(r"Model Number\s*:\s*(\S+)", show_version)
         model = model.group(1) if model else "?"
         version = running_version(show_version) or "?"
+        configure(CFG_PROMPT_QUIET)  # no interactive confirmations from copy
+        enable_syslog()
         report("started", "model={} version={}".format(model, version), model=model, version=version)
         plan = fetch_plan()
-        configure(CFG_PROMPT_QUIET)  # no interactive confirmations from copy/install
-        if image_step(show_version, plan):
-            return 0  # device reloads; ZTP runs this script again afterwards
+        image_step(show_version, plan)
         config_step(plan)
         report("complete", "provisioning finished")
+        send_log()
         return 0
     except Exception as e:  # never reload on a failed or unverified step
         report("failed", str(e))
-        print("ztp: FAILED: {}".format(e))
+        say("ztp: FAILED: {}".format(e))
+        send_log()
         return 1
 
 

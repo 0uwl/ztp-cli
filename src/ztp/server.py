@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import socketserver
 import threading
 import time
 from dataclasses import dataclass, field
@@ -10,11 +11,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from string import Template
 from typing import Dict, Optional, Set, Tuple
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import quote, urlsplit
 
 from .files import CHUNK, Plan, ServedFile
 
 MAX_EVENT_BYTES = 64 * 1024
+MAX_LOG_BYTES = 1024 * 1024
+SERIAL_RE = re.compile(r"[A-Za-z0-9]{1,32}")
 ABORTS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 # Host header / --advertise value: hostname or IPv4 or [IPv6], optional port.
 HOST_RE = re.compile(r"[A-Za-z0-9.\-]+(:\d+)?|\[[0-9A-Fa-f:.]+\](:\d+)?")
@@ -27,9 +30,9 @@ def log(msg: str, level: str = "INFO") -> None:
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {level:<5} {msg}", flush=True)
 
 
-def clean(s: str) -> str:
+def clean(s: str, limit: int = 200) -> str:
     """Make untrusted text safe for a one-line log entry."""
-    return "".join(c if c.isprintable() else "?" for c in s)[:200]
+    return "".join(c if c.isprintable() else "?" for c in s)[:limit]
 
 
 def fmt_size(n: float) -> str:
@@ -105,12 +108,50 @@ def render_script(app: App, host: str) -> str:
     return Template(_template()).substitute(server=json.dumps(f"http://{host}"))  # JSON string == Python literal
 
 
+class SyslogHandler(socketserver.BaseRequestHandler):
+    """One UDP syslog datagram from a device: print it, tagged with the serial if known."""
+
+    server: "SyslogServer"
+
+    def handle(self) -> None:
+        ip = self.client_address[0]
+        app = self.server.http.app
+        msg = re.sub(r"^<\d+>", "", self.request[0].decode("utf-8", "replace")).strip()  # drop <PRI>
+        if msg:
+            log(f"{app.clients.who(ip) if app else ip}  SYSLOG {clean(msg, 1000)}")
+
+
+class SyslogServer(socketserver.UDPServer):
+    def __init__(self, addr: Tuple[str, int], http: "ZtpServer") -> None:
+        super().__init__(addr, SyslogHandler)
+        self.http = http
+
+
 class ZtpServer(ThreadingHTTPServer):
     daemon_threads = True
+    syslog: Optional[SyslogServer] = None  # class defaults: server_close() can run before __init__ ends
+    _syslog_thread: Optional[threading.Thread] = None
 
     def __init__(self, addr: Tuple[str, int], app: Optional[App] = None) -> None:
         super().__init__(addr, Handler)
         self.app = app  # may be set after binding, once hashing is done
+        try:  # same port number as HTTP, so no root is needed and one firewall port pair covers both
+            self.syslog = SyslogServer((addr[0], self.server_address[1]), self)
+        except OSError as e:
+            log(f"syslog: cannot bind UDP {addr[0]}:{self.server_address[1]}: {e.strerror or e}; device syslog not shown", "WARN")
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        if self.syslog and not self._syslog_thread:
+            self._syslog_thread = threading.Thread(target=self.syslog.serve_forever, args=(0.1,), daemon=True)
+            self._syslog_thread.start()
+        super().serve_forever(poll_interval)
+
+    def server_close(self) -> None:
+        if self.syslog:
+            if self._syslog_thread:
+                self.syslog.shutdown()
+            self.syslog.server_close()
+        super().server_close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -156,8 +197,8 @@ class Handler(BaseHTTPRequestHandler):
         t0 = time.monotonic()
         self._touch("contact")
         try:
-            if path == "/plan":
-                self._plan(app, head, shown)
+            if path.startswith("/plan/"):
+                self._plan(app, path[len("/plan/"):], head, shown)
                 return
             route = app.routes.get(path)
             if route is None:
@@ -184,9 +225,8 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             log(f"{self._who()}  {method} {shown}  aborted", "WARN")
 
-    def _plan(self, app: App, head: bool, shown: str) -> None:
-        serial = parse_qs(urlsplit(self.path).query).get("serial", [""])[0]
-        if not re.fullmatch(r"[A-Za-z0-9]{1,32}", serial):
+    def _plan(self, app: App, serial: str, head: bool, shown: str) -> None:
+        if not SERIAL_RE.fullmatch(serial):
             self._reply(400, b"bad serial\n", head=head)
             log(f"{self._who()}  GET {shown}  400", "WARN")
             return
@@ -228,33 +268,73 @@ class Handler(BaseHTTPRequestHandler):
         if self._touch(kind):
             log(f"{self._who()}  STATE {kind} fetched")
 
-    # -- POST /event -----------------------------------------------------
+    # -- POST|PUT /event, /log/<serial> ------------------------------------
+    def _body(self, limit: int) -> bytes:
+        n = int(self.headers.get("Content-Length", ""))
+        if not 0 < n <= limit:
+            raise ValueError("bad length")
+        # We speak HTTP/1.0, so BaseHTTPRequestHandler never answers this; a client that
+        # waits for it (IOS copy, apparently) gives up and we read nothing.
+        if self.headers.get("Expect", "").lower() == "100-continue":
+            self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            self.wfile.flush()
+        body = self.rfile.read(n)
+        if len(body) != n:
+            raise ValueError(f"got {len(body)} of {n} bytes")
+        return body
+
+    def _what(self) -> str:
+        """Request headers that matter when an upload is rejected, for the log."""
+        h = self.headers
+        te = h.get("Transfer-Encoding")
+        return clean(f"type={h.get('Content-Type')} length={h.get('Content-Length')} expect={h.get('Expect')} te={te}")
+
     def do_POST(self) -> None:
-        ip = self.client_address[0]
         self.close_connection = True
         self._touch("contact")
+        path = urlsplit(self.path).path
         try:
-            if urlsplit(self.path).path != "/event":
+            if path == "/event":
+                self._event()
+            elif path.startswith("/log/") and SERIAL_RE.fullmatch(path[len("/log/"):]):
+                self._log_upload(path[len("/log/"):])
+            else:
                 self._reply(404, b"not found\n")
-                log(f"{self._who()}  POST {clean(self.path)}  404", "WARN")
-                return
-            try:
-                n = int(self.headers.get("Content-Length", ""))
-                if not 0 < n <= MAX_EVENT_BYTES:
-                    raise ValueError("bad length")
-                data = json.loads(self.rfile.read(n))
-                if not isinstance(data, dict) or not isinstance(data.get("stage"), str):
-                    raise ValueError("need a JSON object with a string 'stage'")
-            except ValueError as e:  # includes JSONDecodeError and UnicodeDecodeError
-                self._reply(400, b"bad event\n")
-                log(f"{self._who()}  POST /event  400  {clean(str(e))}", "WARN")
-                return
-            msg = clean(str(data.get("message", "")))
-            if isinstance(data.get("serial"), str) and data["serial"] != "unknown":
-                f = [clean(str(data.get(k, "?"))) for k in ("serial", "model", "version")]
-                if self.server.app.clients.register(ip, *f):
-                    log(f"{ip}  DEVICE registered serial={f[0]} model={f[1]} version={f[2]}")
-            log(f"{self._who()}  EVENT stage={clean(data['stage'])} msg={json.dumps(msg)}")
-            self._reply(200, b"ok\n")
+                log(f"{self._who()}  {self.command} {clean(self.path)}  404", "WARN")
         except ABORTS:
-            log(f"{self._who()}  POST /event  aborted", "WARN")
+            log(f"{self._who()}  {self.command} {clean(path)}  aborted", "WARN")
+
+    def _event(self) -> None:
+        ip = self.client_address[0]
+        body = b""
+        try:
+            body = self._body(MAX_EVENT_BYTES)
+            data = json.loads(body)
+            if not isinstance(data, dict) or not isinstance(data.get("stage"), str):
+                raise ValueError("need a JSON object with a string 'stage'")
+        except ValueError as e:  # includes JSONDecodeError and UnicodeDecodeError
+            self._reply(400, b"bad event\n")
+            log(f"{self._who()}  {self.command} /event  400  {clean(str(e))}  {self._what()} body={clean(repr(body[:80]))}", "WARN")
+            return
+        msg = clean(str(data.get("message", "")))
+        if isinstance(data.get("serial"), str) and data["serial"] != "unknown":
+            f = [clean(str(data.get(k, "?"))) for k in ("serial", "model", "version")]
+            if self.server.app.clients.register(ip, *f):
+                log(f"{ip}  DEVICE registered serial={f[0]} model={f[1]} version={f[2]}")
+        log(f"{self._who()}  EVENT stage={clean(data['stage'])} msg={json.dumps(msg)}")
+        self._reply(200, b"ok\n")
+
+    def _log_upload(self, serial: str) -> None:
+        """The device script's own log, in pieces; printed to our log, one line each."""
+        try:
+            text = self._body(MAX_LOG_BYTES).decode("utf-8", "replace")
+        except ValueError as e:
+            self._reply(400, b"bad log\n")
+            log(f"{self._who()}  {self.command} /log  400  {clean(str(e))}  {self._what()}", "WARN")
+            return
+        for line in text.splitlines():
+            if line.strip():
+                log(f"{serial}  DEVLOG {clean(line)}")
+        self._reply(200, b"ok\n")
+
+    do_PUT = do_POST  # IOS `copy flash:x http://...` uploads with PUT
