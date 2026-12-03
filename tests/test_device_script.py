@@ -134,3 +134,11 @@ def test_build_pyz_runs_isolated(tmp_path):
     code = "import sys;sys.path.insert(0,sys.argv[1]);from ztp.server import _template;print(len(_template()))"
     n = subprocess.run([sys.executable, "-I", "-c", code, str(pyz)], check=True, capture_output=True, text=True).stdout
     assert int(n) > 1000
+
+
+def test_config_only_never_upgrades(app, monkeypatch):
+    dev = Device(version="17.06.01")  # differs from anything, but no image is assigned
+    plan = Plan(None, app.default.config, None)
+    assert load(app, dev, monkeypatch, plan=plan)["main"]() == 0
+    assert dev.count("install") == 0 and dev.count("dir flash:") == 0
+    assert dev.events == ["started", "image_skip", "config_downloading", "config_applied", "complete"]

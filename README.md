@@ -14,8 +14,8 @@ Download `ztp.pyz` from the GitHub Releases page (or run `scripts/build.sh`), co
 
 | Option | Meaning |
 |---|---|
-| `--image PATH` | software image to serve (default: `$ZTP_IMAGE`; one of the two is required unless `--devices` is used) |
-| `--config PATH` | plain IOS CLI config to serve (default: `$ZTP_CONFIG`; one of the two is required unless `--devices` is used) |
+| `--image PATH` | software image to serve (default: `$ZTP_IMAGE`). Without `--config` devices are only upgraded, no config is applied |
+| `--config PATH` | plain IOS CLI config to serve (default: `$ZTP_CONFIG`). Without `--image` devices are only configured, never upgraded. At least one of `--image`/`--config` is required unless `--devices` is used |
 | `--devices CSV` | per-device files, one line per device: `serial,image[,config]`. `#` comments and blank lines are ignored, relative paths are relative to the CSV, serials are case-insensitive. A line without a config skips the config step for that device. With this option `--image`/`--config` become optional defaults for serials not in the CSV |
 | `--exclusive` | with `--devices`: serials not in the CSV are refused (404 on `/plan`, the script reports `failed`) instead of getting the defaults |
 | `--bind ADDR` | default `0.0.0.0` |

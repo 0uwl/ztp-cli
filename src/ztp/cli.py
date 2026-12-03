@@ -56,10 +56,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.exclusive and not args.devices:
         parser.error("--exclusive needs --devices")
-    if not args.devices:
-        for label in ("image", "config"):
-            if getattr(args, label) is None:
-                parser.error(f"--{label} or ZTP_{label.upper()} is required")
+    if not args.devices and not (args.image or args.config):
+        parser.error("--image or --config (or --devices) is required")
 
     rows = {}
     if args.devices:

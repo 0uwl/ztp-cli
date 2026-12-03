@@ -115,3 +115,15 @@ def test_exclusive_needs_devices(files):
     img, cfg = files
     with pytest.raises(SystemExit):
         cli.main(["--image", str(img), "--config", str(cfg), "--exclusive"])
+
+
+def test_image_only_or_config_only(files, monkeypatch):
+    img, cfg = files
+    seen = []
+    monkeypatch.setattr(ZtpServer, "serve_forever", lambda self: (seen.append(self.app), (_ for _ in ()).throw(KeyboardInterrupt))[1])
+    assert run("--image", img, "--port", 0) == 0
+    assert seen[0].default.config is None and seen[0].default.image is not None
+    assert run("--config", cfg, "--port", 0) == 0  # no image, so no version needed
+    assert seen[1].default.image is None and seen[1].default.version is None
+    with pytest.raises(SystemExit):
+        cli.main(["--port", "0"])
