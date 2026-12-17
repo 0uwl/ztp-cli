@@ -1,15 +1,15 @@
 # ztp: simple ZTP HTTP server for Cisco Catalyst (IOS XE)
 
-A single-file, dependency-free Python tool (`ztp.pyz`) that serves the HTTP side of Zero Touch Provisioning. A factory-default Catalyst gets an address and a script URL from DHCP (dnsmasq, which you run yourself), downloads the script from this tool, and the script upgrades the image (if needed) and applies a config. Every step is logged to stdout.
+A single static binary (`ztp`, written in Go) that serves the HTTP side of Zero Touch Provisioning. A factory-default Catalyst gets an address and a script URL from DHCP (dnsmasq, which you run yourself), downloads the script from this tool, and the script upgrades the image (if needed) and applies a config. Every step is logged to stdout.
 
 > **Status: not tested on hardware.** The IOS XE commands were written from general knowledge and could not be checked against Cisco documentation or a device. See [Notes and deviations](#notes-and-deviations) and the [hardware checklist](#hardware-validation-checklist).
 
 ## Quick start
 
-Download `ztp.pyz` from the GitHub Releases page (or run `scripts/build.sh`), copy it to the laptop. Needs Python 3.10+ and nothing else; it works offline.
+Download `ztp-linux-amd64` (or `ztp-linux-arm64`) from the GitHub Releases page, check it against `SHA256SUMS`, rename it to `ztp` and `chmod +x` it. Or build it yourself with `scripts/build.sh`. It needs nothing else installed on the laptop (no Python) and works offline.
 
 ```
-./ztp.pyz --image cat9k_iosxe.17.09.04a.SPA.bin --config day0.cfg
+./ztp --image cat9k_iosxe.17.09.04a.SPA.bin --config day0.cfg
 ```
 
 | Option | Meaning |
@@ -19,13 +19,13 @@ Download `ztp.pyz` from the GitHub Releases page (or run `scripts/build.sh`), co
 | `--config PATH` | plain IOS CLI config to serve (default: `$ZTP_CONFIG`). Without `--image` devices are only configured, never upgraded. At least one of `--image`/`--config` is required unless `--devices` is used |
 | `--devices CSV` | per-device files, one line per device: `serial,image[,md5[,config]]` (leave md5 empty to skip it: `FOC1,a.bin,,day0.cfg`). `#` comments and blank lines are ignored, relative paths are relative to the CSV, serials are case-insensitive. A line without a config skips the config step for that device. With this option `--image`/`--config` become optional defaults for serials not in the CSV |
 | `--exclusive` | with `--devices`: serials not in the CSV are refused (404 on `/plan`, the script reports `failed`) instead of getting the defaults |
-| `--bind ADDR` | default `0.0.0.0` |
+| `--bind ADDR` | default `0.0.0.0` (IPv4 only); an IPv6 address such as `::` also works |
 | `--port N` | default `8080` |
 | `--version-override STR` | target version; default is parsed from the image filename (`17.09.04a` from `cat9k_iosxe.17.09.04a.SPA.bin`). Startup fails if it cannot be parsed and no override is given, so a reload loop is impossible |
 | `--advertise HOST[:PORT]` | server address written into the device script; default is the `Host` header of the `/ztp.py` request |
 | `--version` | print version |
 
-File names may only contain letters, digits and `. _ + -`. It runs until Ctrl-C (exit 0). Startup errors exit non-zero.
+File names may only contain letters, digits and `. _ + -`. It runs until Ctrl-C or SIGTERM (exit 0). Startup errors exit 1, usage errors exit 2. Options can also be written with one dash (`-image`) or as `--port=8080`.
 
 ### Flow
 
@@ -40,7 +40,7 @@ Endpoints (exact paths only, nothing else is served): `GET /ztp.py`, `GET /plan?
 
 ```
 sudo install -d /opt/ztp
-sudo install -m 755 ztp.pyz /opt/ztp/
+sudo install -m 755 ztp /opt/ztp/
 sudo install -m 644 cat9k_iosxe.17.09.04a.SPA.bin day0.cfg /opt/ztp/
 sudo cp examples/ztp.service /etc/systemd/system/   # edit the --image/--config names first
 sudo systemctl daemon-reload
@@ -117,7 +117,7 @@ The script POSTs JSON progress events (`started`, `image_skip`, `image_downloadi
 
 ## Notes and deviations
 
-Nothing here could be checked against Cisco documentation or hardware. Verify before relying on it. All command strings are constants at the top of `src/ztp/templates/device_script.py.tmpl`.
+Nothing here could be checked against Cisco documentation or hardware. Verify before relying on it. All command strings are constants at the top of `internal/devicescript/device_script.py.tmpl`. The script is still Python, because it runs in Guest Shell on the device; it is embedded in the binary.
 
 * `install add file flash:<img> activate commit prompt-level none`: the `prompt-level none` suffix is from memory.
 * `file prompt quiet` is configured at the start of the script to suppress copy confirmations, and removed (`no file prompt quiet`) just before `write memory`.
@@ -142,10 +142,17 @@ None of this has been tested yet.
 
 ## Development
 
+Needs Go 1.24+. The device-script tests also need Python 3.10+.
+
 ```
-pip install -e '.[dev]'   # pytest, ruff (dev only; runtime has no dependencies)
-pytest
-scripts/build.sh          # -> dist/ztp.pyz
-python3 -I dist/ztp.pyz --version
+go test -race ./...                   # server, CLI, CSV parsing
+pip install -r requirements-dev.txt   # pytest, ruff (dev only)
+pytest tests/device                   # builds the binary and runs the served script against a fake on-box `cli`
+ruff check .
+scripts/build.sh                      # -> dist/ztp-linux-amd64, dist/ztp-linux-arm64, dist/SHA256SUMS
+scripts/build.sh ./ztp                # host platform only
 ```
-Pushing a tag `v*` builds and attaches `ztp.pyz` to a GitHub Release (`.github/workflows/release.yml`).
+
+Code layout: `cmd/ztp` (entry point, signals), `internal/cli` (flags, startup checks, banner), `internal/server` (HTTP handler, logging), `internal/files` (hashing, version parsing, devices CSV), `internal/devicescript` (the embedded Python device script).
+
+Pushing a tag `v*` runs the checks, builds both binaries with the tag as version, and attaches them and `SHA256SUMS` to a GitHub Release (`.github/workflows/ci.yml`).

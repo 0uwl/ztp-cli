@@ -1,13 +1,9 @@
-"""Run the rendered device script against a fake on-box `cli` module."""
-import subprocess
+"""Run the served device script against a fake on-box `cli` module."""
 import sys
 import types
-from pathlib import Path
 
 import pytest
-
-from ztp.files import Plan, ServedFile
-from ztp.server import App, render_script
+from conftest import IMAGE_NAME, get
 
 SHOW_VERSION = """Cisco IOS XE Software, Version {ver}
 Cisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 17.9.4a, RELEASE
@@ -43,102 +39,106 @@ class Device:
         return sum(c.startswith(prefix) for c in self.cmds)
 
 
-@pytest.fixture
-def app(tmp_path):
-    img, cfg = tmp_path / "cat9k_iosxe.17.09.04a.SPA.bin", tmp_path / "day0.cfg"
-    img.write_bytes(b"i" * 5000)
-    cfg.write_text("hostname x\n")
-    return App(Plan(ServedFile.from_path(img), ServedFile.from_path(cfg), "17.09.04a"))
-
-
-def load(app, dev, monkeypatch, capture_events=True, plan=None):
+def exec_script(source, dev, monkeypatch):
     mod = types.ModuleType("cli")
     mod.cli, mod.configure, mod.configurep = dev.cli, dev.configure, dev.configure
     monkeypatch.setitem(sys.modules, "cli", mod)
     ns = {"_ZTP_NO_AUTORUN": True, "__name__": "ztp_script"}
-    exec(compile(render_script(app, "127.0.0.1:1"), "ztp.py", "exec"), ns)
-    ns["fetch_plan"] = lambda: (plan or app.default).as_json()
-    dev.events, dev.extras = [], []
-    if capture_events:
-        ns["report"] = lambda stage, msg="", **kw: (dev.events.append(stage), dev.extras.append(kw))
+    exec(compile(source, "ztp.py", "exec"), ns)
     return ns
 
 
-def test_renders_and_compiles(app):
-    compile(render_script(app, "10.0.0.1:8080"), "ztp.py", "exec")
+@pytest.fixture
+def load(script, default_plan, monkeypatch):
+    def _load(dev, capture_events=True, plan=None):
+        ns = exec_script(script, dev, monkeypatch)
+        ns["fetch_plan"] = lambda: plan or default_plan
+        dev.events, dev.extras = [], []
+        if capture_events:
+            ns["report"] = lambda stage, msg="", **kw: (dev.events.append(stage), dev.extras.append(kw))
+        return ns
+    return _load
 
 
-def test_skip_image_when_version_matches(app, monkeypatch):
+def test_served_script_compiles_and_has_address(server):
+    text = get(server, "/ztp.py", host="10.0.0.1:8080")
+    compile(text, "ztp.py", "exec")
+    assert 'SERVER = "http://10.0.0.1:8080"\n' in text
+
+
+def test_skip_image_when_version_matches(load):
     dev = Device(version="17.09.04a")  # IOS banner may show 17.9.4a; normalised
-    assert load(app, dev, monkeypatch)["main"]() == 0
+    assert load(dev)["main"]() == 0
     assert dev.count("install") == 0 and dev.count("copy http://127.0.0.1:1/image") == 0
+    assert dev.count("copy http://127.0.0.1:1/config/day0.cfg flash:day0.cfg") == 1
     assert dev.count("copy flash:day0.cfg running-config") == 1 and dev.count("write memory") == 1
     assert dev.extras[0] == {"model": "C9300-24P", "version": "17.09.04a"}
     assert dev.events == ["started", "image_skip", "config_downloading", "config_applied", "complete"]
 
 
-def test_no_config_assigned_skips_config(app, monkeypatch):
+def test_no_config_assigned_skips_config(load, default_plan):
     dev = Device(version="17.09.04a")
-    plan = Plan(app.default.image, None, "17.09.04a")
-    assert load(app, dev, monkeypatch, plan=plan)["main"]() == 0
+    assert load(dev, plan=dict(default_plan, config=None))["main"]() == 0
     assert dev.count("copy flash:") == 0 and dev.count("write memory") == 0
     assert dev.events == ["started", "image_skip", "config_skip", "complete"]
     assert dev.configs[-1] == "no file prompt quiet"
 
 
-def test_skip_image_with_unpadded_version(app, monkeypatch):
+def test_skip_image_with_unpadded_version(load):
     dev = Device(version="17.9.4a")
-    assert load(app, dev, monkeypatch)["main"]() == 0
+    assert load(dev)["main"]() == 0
     assert dev.count("install") == 0
 
 
-def test_install_exactly_once_when_version_differs(app, monkeypatch):
+def test_install_exactly_once_when_version_differs(load, server):
     dev = Device(version="17.06.01")
-    assert load(app, dev, monkeypatch)["main"]() == 0
-    assert dev.count("install add file flash:cat9k_iosxe.17.09.04a.SPA.bin activate commit") == 1
-    assert dev.count("verify /md5 flash:cat9k_iosxe.17.09.04a.SPA.bin " + app.default.image.md5) == 1
+    assert load(dev)["main"]() == 0
+    assert dev.count(f"copy http://127.0.0.1:1/image/{IMAGE_NAME} flash:{IMAGE_NAME}") == 1
+    assert dev.count(f"install add file flash:{IMAGE_NAME} activate commit") == 1
+    assert dev.count(f"verify /md5 flash:{IMAGE_NAME} {server.image_md5}") == 1
     assert dev.count("write memory") == 0 and "config_applied" not in dev.events  # reload ends this run
 
 
-def test_abort_on_md5_mismatch(app, monkeypatch):
+def test_abort_on_md5_mismatch(load):
     dev = Device(md5_ok=False)
-    assert load(app, dev, monkeypatch)["main"]() == 1
+    assert load(dev)["main"]() == 1
     assert dev.count("install") == 0 and dev.events[-1] == "failed"
 
 
-def test_abort_on_insufficient_space(app, monkeypatch):
+def test_abort_on_insufficient_space(load):
     dev = Device(free=100)
-    assert load(app, dev, monkeypatch)["main"]() == 1
+    assert load(dev)["main"]() == 1
     assert dev.count("copy http") == 0 and dev.count("install") == 0
 
 
-def test_abort_on_copy_failure_and_install_failure(app, monkeypatch):
+def test_abort_on_copy_failure_and_install_failure(load):
     dev = Device(copy_ok=False)
-    assert load(app, dev, monkeypatch)["main"]() == 1 and dev.count("install") == 0
+    assert load(dev)["main"]() == 1 and dev.count("install") == 0
     dev = Device(install_ok=False)
-    assert load(app, dev, monkeypatch)["main"]() == 1 and dev.count("install") == 1
+    assert load(dev)["main"]() == 1 and dev.count("install") == 1
 
 
-def test_event_failures_do_not_break_provisioning(app, monkeypatch):
+def test_event_failures_do_not_break_provisioning(load):
     dev = Device(version="17.09.04a")
-    ns = load(app, dev, monkeypatch, capture_events=False)  # real report(): server unreachable
+    ns = load(dev, capture_events=False)  # real report(): server unreachable
     assert ns["main"]() == 0
 
 
-def test_build_pyz_runs_isolated(tmp_path):
-    root = Path(__file__).resolve().parent.parent
-    pyz = tmp_path / "ztp.pyz"
-    subprocess.run(["bash", str(root / "scripts/build.sh"), str(pyz)], check=True, capture_output=True)
-    out = subprocess.run([sys.executable, "-I", str(pyz), "--version"], check=True, capture_output=True, text=True).stdout
-    assert out.startswith("ztp ")
-    code = "import sys;sys.path.insert(0,sys.argv[1]);from ztp.server import _template;print(len(_template()))"
-    n = subprocess.run([sys.executable, "-I", "-c", code, str(pyz)], check=True, capture_output=True, text=True).stdout
-    assert int(n) > 1000
-
-
-def test_config_only_never_upgrades(app, monkeypatch):
+def test_config_only_never_upgrades(load, default_plan):
     dev = Device(version="17.06.01")  # differs from anything, but no image is assigned
-    plan = Plan(None, app.default.config, None)
-    assert load(app, dev, monkeypatch, plan=plan)["main"]() == 0
+    assert load(dev, plan=dict(default_plan, image=None, version=None))["main"]() == 0
     assert dev.count("install") == 0 and dev.count("dir flash:") == 0
     assert dev.events == ["started", "image_skip", "config_downloading", "config_applied", "complete"]
+
+
+def test_fetch_plan_and_report_against_real_server(server, monkeypatch):
+    """The real on-device fetch_plan() and report() against the Go server."""
+    ns = exec_script(get(server, "/ztp.py", host=f"127.0.0.1:{server.port}"), Device(), monkeypatch)
+    ns["SERIAL"] = "FOC9"
+    plan = ns["fetch_plan"]()
+    assert plan["image"]["name"] == IMAGE_NAME and plan["version"] == "17.09.04a"
+    assert plan["config"]["name"] == "day0.cfg" and plan["image"]["md5"] == server.image_md5
+    ns["report"]("started", "hello", model="C9300", version="17.6.1")  # must not raise
+    ns["SERIAL"] = "bad serial"
+    with pytest.raises(ns["Abort"], match="no plan for serial bad serial: HTTP 400"):
+        ns["fetch_plan"]()

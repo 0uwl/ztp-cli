@@ -17,58 +17,78 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      # Dev tools only (ruff, pytest) come from pyproject.toml; the tool itself
-      # has no runtime dependencies, so there is no lockfile.
-      - run: pip install -e '.[dev]'
+      # Dev tools for the device-script tests only; the binary has no Python dependency.
+      - run: pip install -r requirements-dev.txt
       - run: ruff check .
 
   test:
-    name: Test (Python ${{ matrix.python }})
+    name: Go tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go test -race ./...
+
+  device-script:
+    name: Device script (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        # The Python versions of the target laptops: Ubuntu 22.04 and 24.04.
         python: ['3.10', '3.12']
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -e '.[dev]'
-      # Includes the packaging test that builds the pyz and runs it with `python -I`.
-      - run: pytest -v
+      - run: pip install -r requirements-dev.txt
+      # Builds the binary and runs the served script against a fake on-box `cli` module.
+      - run: pytest -v tests/device
 
   publish:
-    name: Release ztp.pyz
-    needs: [check, test]
+    name: Release binaries
+    needs: [check, test, device-script]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
-      # contents: write is for creating the release and uploading the asset.
+      # contents: write is for creating the release and uploading the assets.
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-go@v7
         with:
-          python-version: '3.10'
+          go-version-file: go.mod
       - run: scripts/build.sh
-      - name: Smoke test the built pyz (isolated, as it runs on the laptop)
-        run: python -I dist/ztp.pyz --version
-      - name: Create the GitHub release and attach ztp.pyz
+        env:
+          VERSION: ${{ github.ref_name }}
+      - name: Smoke test the built binary
+        run: dist/ztp-linux-amd64 --version
+      - name: Create the GitHub release and attach the binaries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          assets=(dist/ztp-linux-amd64 dist/ztp-linux-arm64 dist/SHA256SUMS)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "::notice::Release $TAG already exists, replacing its ztp.pyz."
-            gh release upload "$TAG" dist/ztp.pyz --clobber
+            echo "::notice::Release $TAG already exists, replacing its assets."
+            gh release upload "$TAG" "${assets[@]}" --clobber
             exit 0
           fi
           # A semver prerelease carries a hyphen (v1.4.0-rc1).
           flags=(--generate-notes --verify-tag)
           case "$TAG" in *-*) flags+=(--prerelease) ;; esac
-          gh release create "$TAG" dist/ztp.pyz "${flags[@]}"
+          gh release create "$TAG" "${assets[@]}" "${flags[@]}"
