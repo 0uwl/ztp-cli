@@ -12,7 +12,7 @@ updates:
       actions:
         patterns: ['*']
 
-  # The pins in pyproject.toml
+  # The dev-tool pins in requirements-dev.txt (device-script tests)
   - package-ecosystem: pip
     directory: /
     schedule:
