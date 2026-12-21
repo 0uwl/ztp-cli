@@ -1,3 +1,3 @@
 # Dev tools for the device-script tests (tests/device) only; the ztp binary has no Python dependency.
 pytest==9.1.1
-ruff==0.16.9
+ruff==0.17.7
